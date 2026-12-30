@@ -1,14 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
-project(folvo C)
+project(folvo C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+
+option(FOLVO_BUILD_GTK "Build the GTK4 frontend (folvo-gui)" ON)
+option(FOLVO_BUILD_QT  "Build the Qt 6 Quick/QML frontend (folvo-qt)" ON)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 
 pkg_check_modules(MUPDF REQUIRED mupdf)
-pkg_check_modules(GTK4 REQUIRED gtk4)
 pkg_check_modules(TESSERACT REQUIRED tesseract)
 pkg_check_modules(HARFBUZZ REQUIRED harfbuzz)
 
@@ -54,11 +56,41 @@ target_compile_options(folvo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(folvo PRIVATE folvo_core)
 
 # ── folvo-gui: Folvo desktop PDF reader (GTK4) ───────────────────
-add_executable(folvo-gui src/ui/main.c)
-target_include_directories(folvo-gui PRIVATE ${GTK4_INCLUDE_DIRS})
-target_compile_options(folvo-gui PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(folvo-gui PRIVATE folvo_core ${GTK4_LIBRARIES})
-target_link_directories(folvo-gui PRIVATE ${GTK4_LIBRARY_DIRS})
+if(FOLVO_BUILD_GTK)
+    pkg_check_modules(GTK4 REQUIRED gtk4)
+    add_executable(folvo-gui src/ui/main.c)
+    target_include_directories(folvo-gui PRIVATE ${GTK4_INCLUDE_DIRS})
+    target_compile_options(folvo-gui PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(folvo-gui PRIVATE folvo_core ${GTK4_LIBRARIES})
+    target_link_directories(folvo-gui PRIVATE ${GTK4_LIBRARY_DIRS})
+endif()
+
+# ── folvo-qt: Folvo desktop PDF reader (Qt 6 Quick/QML GPU) ──────
+if(FOLVO_BUILD_QT)
+    find_package(Qt6 COMPONENTS Quick QuickControls2 QUIET)
+    if(Qt6_FOUND)
+        add_executable(folvo-qt
+            src/qt/main.cpp
+            src/qt/PdfViewItem.cpp
+            src/qt/PdfViewItem.h
+            src/qt/qml.qrc
+        )
+        set_target_properties(folvo-qt PROPERTIES
+            AUTOMOC ON
+            AUTORCC ON
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+        )
+        target_compile_options(folvo-qt PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(folvo-qt PRIVATE
+            folvo_core
+            Qt6::Quick
+            Qt6::QuickControls2
+        )
+    else()
+        message(STATUS "Qt6 Quick/QuickControls2 not found; skipping folvo-qt")
+    endif()
+endif()
 
 # ── Tests & Deterministic Benchmarks ─────────────────────────────
 add_executable(test_core tests/test_core.c)

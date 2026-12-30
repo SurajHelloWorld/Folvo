@@ -72,3 +72,44 @@ make bench    # runs performance benchmark on 1,000-page PDF
 | Search (raw → trigram-indexed, 1,000 pages) | 977.9 ms → **0.95 ms** (>1,000× faster) |
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for collected requirements, engine comparison, and performance design details.
+
+## Qt 6 Quick / QML GPU Frontend (`folvo-qt`)
+
+`folvo-qt` adds a native GPU-accelerated Qt 6 Quick Scene Graph viewport (`QQuickItem` + `QSGTransformNode` + `QSGSimpleTextureNode`) on top of the unchanged headless C11 `libfolvo` core:
+
+- **GPU-resident LRU tile texture pool**: Tiles are uploaded once as opaque `RGBA8888` `QSGTexture`s and kept resident within a configurable budget (`--gpu-budget-mb <N>` or `FOLVO_GPU_BUDGET_MB`, default `256` MiB).
+- **Transform-only zoom & pan**: Zooming and panning update `QSGTransformNode` matrices with `0.00 MB` texture uploads during interaction.
+- **Strictly non-overlapping composition**: Missing exact-resolution tiles fall back to cropped sub-rects from the single best GPU-resident scale (or page preview), maintaining `1.000×` overdraw.
+- **Exact final sharpness**: `QSGTexture::Linear` during scaled reprojection, `QSGTexture::Nearest` at exact 1:1 target scale once zoom settles.
+- **Integrated GPU & software fallback**: `--rhi vulkan|opengl|software|auto` (or `FOLVO_RHI_BACKEND`).
+
+### Arch Linux (KDE / Native Qt 6)
+
+```bash
+cd packaging/arch
+makepkg -si
+folvo-qt path/to/document.pdf
+```
+
+### Build & Run (CMake + Ninja)
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFOLVO_BUILD_QT=ON
+cmake --build build -j"$(nproc)"
+./build/folvo-qt --rhi auto --gpu-budget-mb 256 path/to/document.pdf
+./build/folvo-qt --bench --rhi vulkan path/to/document.pdf
+```
+
+### RHI Benchmark Summary (Software Drivers in Headless VM)
+
+> Tested on Ubuntu 24.04 VM (4 vCPU, 15 GiB RAM, `xvfb-run`). OpenGL used Mesa `llvmpipe`, Vulkan used Mesa `lavapipe`, and Software used Qt Quick's 2D software renderer. No hardware GPU performance counters exist in this VM. Only one land-use map (`4.PROPOSED_LANDUSE_MAP.pdf`) was present on disk; `plan-10000.pdf` was used as the second heavy PDF.
+
+| PDF | Backend | GPU Used (MB) | Overdraw | Zoom Upload | Frame Median / p95 (ms) | Zoom Settle→Sharp (ms) | RSS (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `4.PROPOSED_LANDUSE_MAP.pdf` | OpenGL | 23.54 | 1.000× | 0.00 MB | 15.80 / 23.15 | 1699.1 | 230.5 |
+| `4.PROPOSED_LANDUSE_MAP.pdf` | Vulkan | 23.54 | 1.000× | 0.00 MB | 19.36 / 34.67 | 976.1 | 240.2 |
+| `4.PROPOSED_LANDUSE_MAP.pdf` | Software | 23.54 | 1.000× | 0.00 MB | 15.82 / 18.32 | 1680.1 | 133.0 |
+| `plan-10000.pdf` | OpenGL | 18.00 | 1.000× | 0.00 MB | 15.35 / 40.61 | 16.7 | 207.3 |
+| `plan-10000.pdf` | Vulkan | 18.00 | 1.000× | 0.00 MB | 24.23 / 59.02 | 18.8 | 226.8 |
+| `plan-10000.pdf` | Software | 22.00 | 1.000× | 0.00 MB | 13.44 / 18.69 | 48.2 | 118.5 |
+

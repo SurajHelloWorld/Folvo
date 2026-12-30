@@ -1,0 +1,273 @@
+#pragma once
+
+#include "folvo.h"
+
+#include <QColor>
+#include <QHash>
+#include <QImage>
+#include <QMatrix4x4>
+#include <QPointF>
+#include <QQuickItem>
+#include <QSGTexture>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+#include <QVector>
+
+#include <atomic>
+#include <cstdint>
+
+class QSGNode;
+class QSGSimpleRectNode;
+class QSGSimpleTextureNode;
+class QSGTransformNode;
+
+class PdfViewItem : public QQuickItem {
+    Q_OBJECT
+    Q_PROPERTY(QString filePath READ filePath NOTIFY documentChanged)
+    Q_PROPERTY(QString fileName READ fileName NOTIFY documentChanged)
+    Q_PROPERTY(int pageCount READ pageCount NOTIFY documentChanged)
+    Q_PROPERTY(int currentPage READ currentPage WRITE setCurrentPage NOTIFY currentPageChanged)
+    Q_PROPERTY(float zoom READ zoom NOTIFY zoomChanged)
+    Q_PROPERTY(int rotation READ rotation NOTIFY rotationChanged)
+    Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY darkModeChanged)
+    Q_PROPERTY(bool showPerf READ showPerf WRITE setShowPerf NOTIFY showPerfChanged)
+    Q_PROPERTY(int gpuBudgetMB READ gpuBudgetMB WRITE setGpuBudgetMB NOTIFY gpuBudgetChanged)
+    Q_PROPERTY(qint64 gpuUsedBytes READ gpuUsedBytes NOTIFY perfTextChanged)
+    Q_PROPERTY(qint64 uploadBytesTotal READ uploadBytesTotal NOTIFY perfTextChanged)
+    Q_PROPERTY(qint64 uploadCountTotal READ uploadCountTotal NOTIFY perfTextChanged)
+    Q_PROPERTY(QString activeBackend READ activeBackend NOTIFY perfTextChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    Q_PROPERTY(QString perfText READ perfText NOTIFY perfTextChanged)
+    Q_PROPERTY(QVariantList outlineModel READ outlineModel NOTIFY documentChanged)
+    Q_PROPERTY(QVariantList layerModel READ layerModel NOTIFY layersChanged)
+    Q_PROPERTY(QVariantList annotModel READ annotModel NOTIFY annotsChanged)
+    Q_PROPERTY(QString searchStatus READ searchStatus NOTIFY searchChanged)
+    Q_PROPERTY(bool hasDocument READ hasDocument NOTIFY documentChanged)
+
+public:
+    explicit PdfViewItem(QQuickItem *parent = nullptr);
+    ~PdfViewItem() override;
+
+    QString filePath() const { return m_filePath; }
+    QString fileName() const { return m_fileName; }
+    int pageCount() const { return m_pageCount; }
+    int currentPage() const { return m_currentPage; }
+    float zoom() const { return m_zoom; }
+    int rotation() const { return m_rotation; }
+    bool darkMode() const { return m_darkMode; }
+    bool showPerf() const { return m_showPerf; }
+    int gpuBudgetMB() const { return m_gpuBudgetMB; }
+    qint64 gpuUsedBytes() const { return static_cast<qint64>(m_gpuUsedBytes.load()); }
+    qint64 uploadBytesTotal() const { return static_cast<qint64>(m_uploadBytesTotal.load()); }
+    qint64 uploadCountTotal() const { return static_cast<qint64>(m_uploadCountTotal.load()); }
+    QString activeBackend() const { return m_activeBackend; }
+    QString statusText() const { return m_statusText; }
+    QString perfText() const { return m_perfText; }
+    QVariantList outlineModel() const { return m_outline; }
+    QVariantList layerModel() const { return m_layers; }
+    QVariantList annotModel() const { return m_annots; }
+    QString searchStatus() const { return m_searchStatus; }
+    bool hasDocument() const { return m_doc != nullptr; }
+
+    void setCurrentPage(int page);
+    void setDarkMode(bool dark);
+    void setShowPerf(bool show);
+    void setGpuBudgetMB(int mb);
+
+    Q_INVOKABLE bool openFile(const QString &pathOrUrl, const QString &password = QString());
+    Q_INVOKABLE void closeDocument();
+    Q_INVOKABLE void saveIncremental();
+    Q_INVOKABLE void goToPage(int page0Based);
+    Q_INVOKABLE void nextPage();
+    Q_INVOKABLE void prevPage();
+    Q_INVOKABLE void zoomByAt(double factor, double anchorX, double anchorY);
+    Q_INVOKABLE void zoomIn();
+    Q_INVOKABLE void zoomOut();
+    Q_INVOKABLE void fitWidth();
+    Q_INVOKABLE void fitPage();
+    Q_INVOKABLE void rotateCW();
+    Q_INVOKABLE void rotateCCW();
+    Q_INVOKABLE void toggleLayer(int layerId, bool enabled);
+    Q_INVOKABLE void deleteAnnot(int annotIndex);
+    Q_INVOKABLE void runSearch(const QString &query, bool backward = false);
+    Q_INVOKABLE void clearSearch();
+    Q_INVOKABLE void panBy(double dx, double dy);
+    Q_INVOKABLE void ocrCurrentPage();
+    Q_INVOKABLE void deleteCurrentPage();
+    Q_INVOKABLE void duplicateCurrentPage();
+    Q_INVOKABLE void insertBlankPage();
+
+    /* Benchmark / telemetry helpers (also usable from C++ harness) */
+    bool isCurrentViewSharp() const { return m_currentViewSharp.load(); }
+    int pendingQueueDepth() const;
+    double lastFrameMs() const { return m_lastFrameMs.load(); }
+    double lastOverdrawRatio() const { return m_lastOverdrawRatio.load(); }
+    uint64_t evictionsTotal() const { return m_evictionsTotal.load(); }
+    uint64_t gpuTileCount() const { return m_gpuTileCount.load(); }
+    uint64_t frameCount() const { return m_frameCount.load(); }
+    uint64_t cacheHitsTotal() const { return m_gpuHitsTotal.load(); }
+    void resetUploadCounters();
+    void forceZoomSettleNow();
+    void setZoomImmediate(float newZoom, double anchorX, double anchorY);
+    void getDocStats(fv_perf_stats *out) const;
+
+signals:
+    void documentChanged();
+    void currentPageChanged();
+    void zoomChanged();
+    void rotationChanged();
+    void darkModeChanged();
+    void showPerfChanged();
+    void gpuBudgetChanged();
+    void statusTextChanged();
+    void perfTextChanged();
+    void layersChanged();
+    void annotsChanged();
+    void searchChanged();
+
+protected:
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+    void releaseResources() override;
+    void geometryChange(const QRectF &newGeo, const QRectF &oldGeo) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void hoverMoveEvent(QHoverEvent *event) override;
+
+private slots:
+    void onZoomSettled();
+    void updatePerfHud();
+    void onSceneGraphInvalidated();
+
+private:
+    struct TileKey {
+        int page = -1;
+        int rotation = 0;
+        int scaleQ = 0; /* lround(scale * 1000), 0 for preview */
+        int tx = 0;
+        int ty = 0;
+        uint64_t layerRev = 0;
+        bool dark = false;
+        bool isPreview = false;
+
+        bool operator==(const TileKey &o) const {
+            return page == o.page && rotation == o.rotation && scaleQ == o.scaleQ &&
+                   tx == o.tx && ty == o.ty && layerRev == o.layerRev &&
+                   dark == o.dark && isPreview == o.isPreview;
+        }
+    };
+
+    friend inline size_t qHash(const TileKey &k, size_t seed = 0) {
+        size_t h = qHash(k.page, seed);
+        h ^= qHash(k.rotation, seed + 1) * 0x9e3779b97f4a7c15ULL;
+        h ^= qHash(k.scaleQ, seed + 2) * 0xbf58476d1ce4e5b9ULL;
+        h ^= qHash(k.tx, seed + 3) * 0x94d049bb133111ebULL;
+        h ^= qHash(k.ty, seed + 4) * 0x2545f4914f6cdd1dULL;
+        h ^= qHash(k.layerRev, seed + 5);
+        h ^= (k.dark ? 1u : 0u) | (k.isPreview ? 2u : 0u);
+        return h;
+    }
+
+    struct GpuTileEntry {
+        QSGTexture *texture = nullptr;
+        size_t gpuBytes = 0;
+        int width = 0;
+        int height = 0;
+        float scale = 1.0f;
+        int page = -1;
+        int rotation = 0;
+        int tx = 0;
+        int ty = 0;
+        uint64_t layerRev = 0;
+        bool dark = false;
+        bool isPreview = false;
+        uint64_t lastUsedTick = 0;
+        bool usedThisFrame = false;
+    };
+
+    void rebuildLayout();
+    void clampScroll();
+    double pageXOrigin(int page, double viewW) const;
+    int findPageAtY(double docY) const;
+    void refreshOutline();
+    void refreshLayers();
+    void refreshAnnots();
+    void scheduleGpuClear();
+    void setStatus(const QString &msg);
+    void setZoomAt(float newZoom, double anchorX, double anchorY);
+    static void onTileReadyStatic(fv_doc *doc, int page, void *ud);
+    static QString backendNameFromWindow(QQuickWindow *win);
+
+    QSGTexture *uploadTileToGpu(fv_tile_buf *buf, bool dark, size_t *outBytes, int *outW, int *outH);
+    void evictGpuPoolIfNeeded(size_t budgetBytes);
+    void clearGpuPoolImmediate();
+
+    fv_doc *m_doc = nullptr;
+    fv_config m_cfg{};
+    QString m_filePath;
+    QString m_fileName;
+    int m_pageCount = 0;
+    int m_currentPage = 0;
+    float m_zoom = 1.0f;
+    int m_rotation = 0;
+    bool m_darkMode = false;
+    bool m_showPerf = false;
+    int m_tileSize = 512;
+    uint64_t m_layerRev = 0;
+
+    QVector<double> m_pageY;
+    QVector<double> m_pageW;
+    QVector<double> m_pageH;
+    QVector<double> m_pagePtW;
+    QVector<double> m_pagePtH;
+    double m_totalH = 0.0;
+    double m_maxW = 0.0;
+    double m_scrollX = 0.0;
+    double m_scrollY = 0.0;
+
+    QPointF m_lastMouse{0, 0};
+    bool m_panning = false;
+    QPointF m_panStart{0, 0};
+    double m_panStartScrollX = 0.0;
+    double m_panStartScrollY = 0.0;
+
+    /* GPU-resident texture pool (accessed strictly on the Scene Graph render thread) */
+    QHash<TileKey, GpuTileEntry> m_gpuPool;
+    int m_gpuBudgetMB = 256;
+    std::atomic<bool> m_clearGpuPending{false};
+    uint64_t m_tick = 0;
+
+    /* Telemetry counters */
+    std::atomic<uint64_t> m_gpuUsedBytes{0};
+    std::atomic<uint64_t> m_gpuTileCount{0};
+    std::atomic<uint64_t> m_uploadBytesTotal{0};
+    std::atomic<uint64_t> m_uploadCountTotal{0};
+    std::atomic<uint64_t> m_gpuHitsTotal{0};
+    std::atomic<uint64_t> m_evictionsTotal{0};
+    std::atomic<uint64_t> m_frameCount{0};
+    std::atomic<double> m_lastFrameMs{0.0};
+    std::atomic<double> m_lastOverdrawRatio{0.0};
+    std::atomic<bool> m_currentViewSharp{false};
+    QString m_activeBackend = QStringLiteral("auto");
+
+    uint64_t m_viewGen = 0;
+    uint64_t m_lastSubmitKey = 0;
+    std::atomic<bool> m_redrawPending{false};
+
+    bool m_zoomSettling = false;
+    QTimer m_zoomTimer;
+    QTimer m_perfTimer;
+
+    QString m_statusText = QStringLiteral("Open a PDF (Ctrl+O)");
+    QString m_perfText;
+    QVariantList m_outline;
+    QVariantList m_layers;
+    QVariantList m_annots;
+
+    QString m_lastSearch;
+    QVector<fv_search_hit> m_searchHits;
+    int m_searchIdx = -1;
+    QString m_searchStatus;
+};

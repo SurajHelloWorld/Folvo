@@ -1,0 +1,49 @@
+# Maintainer: Folvo Contributors
+pkgname=folvo-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Ultra-fast, clean, minimal PDF reader for Linux powered by Folvo Core (libfolvo) with Qt 6 Quick GPU rendering"
+arch=('x86_64')
+url="https://github.com/SurajHelloWorld/folvo"
+license=('AGPL3')
+depends=(
+  'qt6-base'
+  'qt6-declarative'
+  'libmupdf'
+  'tesseract'
+  'tesseract-data-eng'
+  'harfbuzz'
+  'openjpeg2'
+  'jbig2dec'
+  'libjpeg-turbo'
+  'gumbo-parser'
+  'mujs'
+  'zlib'
+)
+makedepends=(
+  'cmake'
+  'ninja'
+  'pkgconf'
+  'git'
+)
+optdepends=(
+  'gtk4: optional GTK4 fallback frontend (folvo-gui)'
+)
+provides=('folvo' 'folvo-qt')
+conflicts=('folvo')
+source=("$pkgname::git+https://github.com/SurajHelloWorld/folvo.git")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname"
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFOLVO_BUILD_QT=ON -DFOLVO_BUILD_GTK=OFF
+  cmake --build build -j"$(nproc)"
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+  install -Dm755 build/folvo-qt "$pkgdir/usr/bin/folvo-qt"
+  install -Dm755 build/folvo "$pkgdir/usr/bin/folvo"
+  install -Dm644 folvo.desktop "$pkgdir/usr/share/applications/folvo.desktop"
+  sed -i 's|Exec=folvo-gui|Exec=folvo-qt|' "$pkgdir/usr/share/applications/folvo.desktop"
+}
