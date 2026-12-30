@@ -236,6 +236,7 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
         struct timespec cts;
         clock_gettime(CLOCK_MONOTONIC, &cts);
         tile->created_ns = (uint64_t)cts.tv_sec * 1000000000ULL + (uint64_t)cts.tv_nsec;
+        tile->render_cpu_us = cpu_us;
     }
 
     fv_tile_cache_put(&doc->tiles, &job->key, tile);
@@ -454,6 +455,29 @@ void fv_render_get_perf_counters(const fv_doc *doc, fv_render_perf_counters *out
     out->jobs_dedup_inflight = atomic_load(&doc->jobs_dedup_inflight);
 }
 
+void fv_render_get_tile_audit_stats(const fv_doc *doc, fv_tile_audit_stats *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!doc) return;
+    fv_tile_cache *c = (fv_tile_cache *)&doc->tiles;
+    pthread_mutex_lock(&c->mu);
+    out->rendered_total_count = c->put_count;
+    out->rendered_total_cpu_us = c->put_cpu_us;
+    out->fetched_count = c->fetched_count;
+    out->fetched_cpu_us = c->fetched_cpu_us;
+    out->never_fetched_evicted_count = c->evicted_unfetched_count;
+    out->never_fetched_evicted_cpu_us = c->evicted_unfetched_cpu_us;
+    fv_tile_entry *e = c->lru_head;
+    while (e) {
+        if (!e->fetched_by_ui) {
+            out->never_fetched_cached_count++;
+            out->never_fetched_cached_cpu_us += e->render_cpu_us;
+        }
+        e = e->lru_next;
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
 void fv_render_pool_stop(fv_doc *doc) {
     if (!doc->workers) return;
     pthread_mutex_lock(&doc->rq.mu);
@@ -516,7 +540,10 @@ fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotati
     key.layer_cfg_hash = atomic_load(&doc->layer_cfg_hash);
 
     fv_tile_buf *hit = fv_tile_cache_get(&doc->tiles, &key);
-    if (hit) return hit;
+    if (hit) {
+        fv_tile_cache_mark_fetched(&doc->tiles, &key);
+        return hit;
+    }
 
     fv_render_job job;
     memset(&job, 0, sizeof(job));
@@ -545,7 +572,10 @@ fv_tile_buf *fv_preview_get_or_queue(fv_doc *doc, int page, int target_width, in
     key.layer_cfg_hash = atomic_load(&doc->layer_cfg_hash);
 
     fv_tile_buf *hit = fv_tile_cache_get(&doc->tiles, &key);
-    if (hit) return hit;
+    if (hit) {
+        fv_tile_cache_mark_fetched(&doc->tiles, &key);
+        return hit;
+    }
 
     fv_render_job job;
     memset(&job, 0, sizeof(job));

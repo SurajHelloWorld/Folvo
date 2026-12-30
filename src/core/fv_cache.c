@@ -150,6 +150,25 @@ fv_tile_buf *fv_tile_cache_get(fv_tile_cache *c, const fv_tile_key *k) {
     return NULL;
 }
 
+void fv_tile_cache_mark_fetched(fv_tile_cache *c, const fv_tile_key *k) {
+    uint64_t h = fv_tile_key_hash(k);
+    size_t b = (size_t)(h & (FV_TILE_HASH_BUCKETS - 1));
+    pthread_mutex_lock(&c->mu);
+    fv_tile_entry *e = c->buckets[b];
+    while (e) {
+        if (e->hash == h && fv_tile_key_eq(&e->key, k)) {
+            if (!e->fetched_by_ui) {
+                e->fetched_by_ui = true;
+                c->fetched_count++;
+                c->fetched_cpu_us += e->render_cpu_us;
+            }
+            break;
+        }
+        e = e->hash_next;
+    }
+    pthread_mutex_unlock(&c->mu);
+}
+
 void fv_tile_cache_put(fv_tile_cache *c, const fv_tile_key *k, fv_tile_buf *buf) {
     if (!buf) return;
     uint64_t h = fv_tile_key_hash(k);
@@ -177,6 +196,10 @@ void fv_tile_cache_put(fv_tile_cache *c, const fv_tile_key *k, fv_tile_buf *buf)
             victim = victim->lru_prev;
         }
         if (!victim) break;
+        if (!victim->fetched_by_ui) {
+            c->evicted_unfetched_count++;
+            c->evicted_unfetched_cpu_us += victim->render_cpu_us;
+        }
         tile_lru_remove(c, victim);
         tile_hash_remove(c, victim);
         c->used_bytes -= victim->buf->byte_size;
@@ -192,10 +215,14 @@ void fv_tile_cache_put(fv_tile_cache *c, const fv_tile_key *k, fv_tile_buf *buf)
     ne->key = *k;
     ne->hash = h;
     ne->buf = fv_tile_buf_ref(buf);
+    ne->render_cpu_us = buf->render_cpu_us;
+    ne->fetched_by_ui = false;
     ne->hash_next = c->buckets[b];
     c->buckets[b] = ne;
     tile_lru_push_front(c, ne);
     c->used_bytes += buf->byte_size;
+    c->put_count++;
+    c->put_cpu_us += buf->render_cpu_us;
     pthread_mutex_unlock(&c->mu);
 }
 

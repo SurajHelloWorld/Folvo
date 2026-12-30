@@ -227,6 +227,19 @@ void     fv_render_get_efficiency_stats(const fv_doc *doc, uint64_t *out_useful_
                                         uint64_t *out_wasted_us, uint64_t *out_skipped_stale);
 void     fv_render_get_perf_counters(const fv_doc *doc, fv_render_perf_counters *out);
 
+typedef struct fv_tile_audit_stats {
+    uint64_t rendered_total_count;
+    uint64_t rendered_total_cpu_us;
+    uint64_t fetched_count;
+    uint64_t fetched_cpu_us;
+    uint64_t never_fetched_cached_count;
+    uint64_t never_fetched_cached_cpu_us;
+    uint64_t never_fetched_evicted_count;
+    uint64_t never_fetched_evicted_cpu_us;
+} fv_tile_audit_stats;
+
+void     fv_render_get_tile_audit_stats(const fv_doc *doc, fv_tile_audit_stats *out);
+
 /* Queue background tile render. Returns cached tile immediately if hit (caller must unref). */
 fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotation,
                                   int tile_x, int tile_y, int priority, uint64_t view_gen);

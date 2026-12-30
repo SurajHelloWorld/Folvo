@@ -23,6 +23,7 @@ struct fv_tile_buf {
     uint8_t *rgba;
     size_t byte_size;
     uint64_t created_ns;
+    uint64_t render_cpu_us;
 };
 
 fv_tile_buf *fv_tile_buf_alloc(int width, int height);
@@ -43,6 +44,8 @@ typedef struct fv_tile_entry {
     fv_tile_key key;
     uint64_t hash;
     fv_tile_buf *buf;
+    uint64_t render_cpu_us;
+    bool fetched_by_ui;
     struct fv_tile_entry *hash_next;
     struct fv_tile_entry *lru_prev;
     struct fv_tile_entry *lru_next;
@@ -57,6 +60,12 @@ typedef struct fv_tile_cache {
     size_t budget_bytes;
     uint64_t hits;
     uint64_t misses;
+    uint64_t put_count;
+    uint64_t put_cpu_us;
+    uint64_t fetched_count;
+    uint64_t fetched_cpu_us;
+    uint64_t evicted_unfetched_count;
+    uint64_t evicted_unfetched_cpu_us;
 } fv_tile_cache;
 
 /* ── Display List Cache (keyed by page + page_rev + layer_cfg_hash) ─ */
@@ -275,6 +284,7 @@ bool     fv_tile_key_eq(const fv_tile_key *a, const fv_tile_key *b);
 void fv_tile_cache_init(fv_tile_cache *c, size_t budget_bytes);
 void fv_tile_cache_destroy(fv_tile_cache *c);
 fv_tile_buf *fv_tile_cache_get(fv_tile_cache *c, const fv_tile_key *k);
+void fv_tile_cache_mark_fetched(fv_tile_cache *c, const fv_tile_key *k);
 void fv_tile_cache_put(fv_tile_cache *c, const fv_tile_key *k, fv_tile_buf *buf);
 void fv_tile_cache_invalidate_page(fv_tile_cache *c, int page);
 void fv_tile_cache_clear(fv_tile_cache *c);

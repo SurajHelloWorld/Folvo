@@ -313,6 +313,10 @@ void PdfViewItem::getPerfCounters(fv_render_perf_counters *out) const {
     fv_render_get_perf_counters(m_doc, out);
 }
 
+void PdfViewItem::getTileAuditStats(fv_tile_audit_stats *out) const {
+    fv_render_get_tile_audit_stats(m_doc, out);
+}
+
 static uint64_t steadyNowNs() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -389,6 +393,7 @@ void PdfViewItem::resetResQualityStats() {
     QMutexLocker lk(&m_statsMu);
     m_resQuality = ResQualityStats{};
     m_lastFocalEffRatio = 0.0;
+    m_lastFocalEffScale = 0.0;
     m_lastFocalLevel = -999;
 }
 
@@ -1440,6 +1445,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
 
         const bool useExactFilter = (!inMotion && std::fabs(pyrScale - m_zoom) / std::max(0.01f, m_zoom) < 0.02f);
         int submittedThisFrame = 0;
+        uint64_t fallbackLookupsThisFrame = 0;
+        uint64_t uploadsThisFrame = 0;
         bool anyMissing = false;
         double pageNativeA = 0.0;
         double vpWeightedScale = 0.0;
@@ -1465,6 +1472,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                 int totalNeeded = (fx1 - fx0 + 1) * (fy1 - fy0 + 1);
                 for (int fty = fy0; fty <= fy1; ++fty) {
                     for (int ftx = fx0; ftx <= fx1; ++ftx) {
+                        fallbackLookupsThisFrame++;
                         TileKey fkey{p, m_rotation, fScaleQ, ftx, fty, m_layerRev, m_darkMode};
                         auto fit = m_gpuPool.find(fkey);
                         if (fit == m_gpuPool.end() || !fit.value().texture) continue;
@@ -1553,6 +1561,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                                 QSGTexture *tex = uploadTileToGpu(buf, m_darkMode, &bytes, &w, &h);
                                 fv_tile_unref(buf);
                                 if (tex) {
+                                    uploadsThisFrame++;
                                     const uint64_t upNs = steadyNowNs();
                                     const bool staleUp = (std::fabs(pyrScale - m_zoom) / std::max(0.01f, m_zoom) > 0.15f);
                                     GpuTileEntry e;
@@ -1625,6 +1634,9 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             }
         }
 
+        m_lastFallbackLookups.store(fallbackLookupsThisFrame);
+        m_lastFrameUploads.store(uploadsThisFrame);
+
         nativeCoveredArea += std::min(pageVisA, pageNativeA);
         if (hasBase) {
             validCoveredArea += pageVisA;
@@ -1635,7 +1647,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         /* Accurate area-weighted effective resolution ratio bands (whole viewport + central 40% focal region) */
         if (vpWeightedArea > 1.0 && m_zoom > 0.001f) {
             const double vpRatio = (vpWeightedScale / vpWeightedArea) / m_zoom;
-            const double fRatio = (focWeightedArea > 1.0) ? ((focWeightedScale / focWeightedArea) / m_zoom) : vpRatio;
+            const double fScale = (focWeightedArea > 1.0) ? (focWeightedScale / focWeightedArea) : (vpWeightedScale / vpWeightedArea);
+            const double fRatio = fScale / m_zoom;
             auto bumpBand = [](double r, uint64_t &b100, uint64_t &b75, uint64_t &b50, uint64_t &b25, uint64_t &bLo) {
                 if (r >= 0.99) b100++;
                 else if (r >= 0.75) b75++;
@@ -1651,8 +1664,14 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                      m_resQuality.focal50_75, m_resQuality.focal25_50, m_resQuality.focalBelow25);
             if (m_lastFocalLevel == pyrLevel && m_lastFocalEffRatio > 0.0 && fRatio + 0.05 < m_lastFocalEffRatio) {
                 m_resQuality.focalRegressions++;
+                if (fScale + 0.02 < m_lastFocalEffScale) {
+                    m_resQuality.focalTrueRegressions++;
+                } else {
+                    m_resQuality.focalNaturalZoomDrops++;
+                }
             }
             m_lastFocalEffRatio = fRatio;
+            m_lastFocalEffScale = fScale;
             m_lastFocalLevel = pyrLevel;
         }
 

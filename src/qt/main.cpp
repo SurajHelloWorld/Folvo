@@ -169,6 +169,31 @@ int main(int argc, char *argv[]) {
                 std::vector<double> panFrameMs;
                 std::vector<double> cameraMs;
                 std::vector<double> syncMs;
+
+                struct FrameSpike {
+                    const char *phase;
+                    double dtMs;
+                    double updateMs;
+                    double cameraMs;
+                    double zoom;
+                    int pyrLevel;
+                    uint64_t fbLookups;
+                    uint64_t uploads;
+                    int queueDepth;
+                    bool active;
+                    bool exposed;
+                    bool visible;
+                };
+                std::vector<FrameSpike> spikes50;
+                uint64_t totalSpikes50 = 0;
+                uint64_t maxFallbackLookups = 0;
+
+                double zoomStart = 0.0;
+                double zoomEnd = 0.0;
+                double zoomMin = 1e9;
+                double zoomMax = 0.0;
+                int zoomSteps = 0;
+                int panSteps = 0;
             };
 
             auto st = std::make_shared<BenchState>();
@@ -213,6 +238,8 @@ int main(int argc, char *argv[]) {
 
                 fv_render_perf_counters pc{};
                 pdf->getPerfCounters(&pc);
+                fv_tile_audit_stats ta{};
+                pdf->getTileAuditStats(&ta);
                 const auto lt = pdf->getTileLifetimeStats();
                 const auto rq = pdf->getResQualityStats();
                 int wMax = 0, wNav = 0, wCur = 0;
@@ -345,7 +372,33 @@ int main(int argc, char *argv[]) {
                     "    \"focal_pct_50_75\": %.1f,\n"
                     "    \"focal_pct_25_50\": %.1f,\n"
                     "    \"focal_pct_below25\": %.1f,\n"
-                    "    \"focal_regressions\": %llu\n"
+                    "    \"focal_regressions\": %llu,\n"
+                    "    \"focal_true_regressions\": %llu,\n"
+                    "    \"focal_natural_zoom_drops\": %llu\n"
+                    "  },\n"
+                    "  \"tile_audit\": {\n"
+                    "    \"rendered_total_count\": %llu,\n"
+                    "    \"rendered_total_cpu_ms\": %.1f,\n"
+                    "    \"fetched_count\": %llu,\n"
+                    "    \"fetched_cpu_ms\": %.1f,\n"
+                    "    \"never_fetched_cached_count\": %llu,\n"
+                    "    \"never_fetched_cached_cpu_ms\": %.1f,\n"
+                    "    \"never_fetched_evicted_count\": %llu,\n"
+                    "    \"never_fetched_evicted_cpu_ms\": %.1f\n"
+                    "  },\n"
+                    "  \"trajectory\": {\n"
+                    "    \"zoom_wall_ms\": %.1f,\n"
+                    "    \"zoom_frames\": %zu,\n"
+                    "    \"zoom_steps\": %d,\n"
+                    "    \"zoom_start\": %.4f,\n"
+                    "    \"zoom_end\": %.4f,\n"
+                    "    \"zoom_min\": %.4f,\n"
+                    "    \"zoom_max\": %.4f,\n"
+                    "    \"pan_wall_ms\": %.1f,\n"
+                    "    \"pan_frames\": %zu,\n"
+                    "    \"pan_steps\": %d,\n"
+                    "    \"max_fallback_lookups\": %llu,\n"
+                    "    \"spikes_over_50ms_total\": %llu\n"
                     "  },\n"
                     "  \"memory_breakdown\": {\n"
                     "    \"mupdf_store_budget_mb\": %.1f,\n"
@@ -416,6 +469,22 @@ int main(int argc, char *argv[]) {
                     100.0 * rq.focal50_75 / rqDen, 100.0 * rq.focal25_50 / rqDen,
                     100.0 * rq.focalBelow25 / rqDen,
                     static_cast<unsigned long long>(rq.focalRegressions),
+                    static_cast<unsigned long long>(rq.focalTrueRegressions),
+                    static_cast<unsigned long long>(rq.focalNaturalZoomDrops),
+                    static_cast<unsigned long long>(ta.rendered_total_count),
+                    ta.rendered_total_cpu_us / 1000.0,
+                    static_cast<unsigned long long>(ta.fetched_count),
+                    ta.fetched_cpu_us / 1000.0,
+                    static_cast<unsigned long long>(ta.never_fetched_cached_count),
+                    ta.never_fetched_cached_cpu_us / 1000.0,
+                    static_cast<unsigned long long>(ta.never_fetched_evicted_count),
+                    ta.never_fetched_evicted_cpu_us / 1000.0,
+                    st->zoomWallMs, st->zoomFrameMs.size(), st->zoomSteps,
+                    st->zoomStart, st->zoomEnd,
+                    st->zoomMin < 1e8 ? st->zoomMin : 0.0, st->zoomMax,
+                    st->panWallMs, st->panFrameMs.size(), st->panSteps,
+                    static_cast<unsigned long long>(st->maxFallbackLookups),
+                    static_cast<unsigned long long>(st->totalSpikes50),
                     pdf->mupdfStoreBudgetBytes() / (1024.0 * 1024.0),
                     ps.tile_cache_bytes / (1024.0 * 1024.0),
                     ps.tile_cache_budget / (1024.0 * 1024.0),
@@ -428,6 +497,14 @@ int main(int argc, char *argv[]) {
                     ps.rss_bytes / (1024.0 * 1024.0),
                     (st->blankFrames == 0 && st->partialFrames == 0 && st->minValidCovPct >= 99.99) ? "true" : "false",
                     pdf->isCurrentViewSharp() ? "true" : "false");
+                for (const auto &sp : st->spikes50) {
+                    std::fprintf(stderr,
+                                 "SPIKE>50ms phase=%s dt=%.2fms update=%.2fms cam=%.3fms zoom=%.3f L%d fb_lookups=%llu uploads=%llu q=%d act=%d exp=%d vis=%d\n",
+                                 sp.phase, sp.dtMs, sp.updateMs, sp.cameraMs, sp.zoom, sp.pyrLevel,
+                                 static_cast<unsigned long long>(sp.fbLookups),
+                                 static_cast<unsigned long long>(sp.uploads),
+                                 sp.queueDepth, sp.active ? 1 : 0, sp.exposed ? 1 : 0, sp.visible ? 1 : 0);
+                }
                 std::fflush(stdout);
                 QCoreApplication::exit(0);
             };
@@ -462,6 +539,8 @@ int main(int argc, char *argv[]) {
                         st->phase = BenchState::RunSeq;
                         st->step = 0;
                         st->phaseTimer.restart();
+                        st->frameTimer.restart();
+                        st->zoomStart = st->fitZoom;
                     } else {
                         pdf->update();
                     }
@@ -469,6 +548,7 @@ int main(int argc, char *argv[]) {
                     const double totalDur = soak120Mode ? 120000.0 : (suspendTestMode ? 10000.0 : 8000.0);
                     const double t = std::clamp(elapsed / totalDur, 0.0, 1.0);
                     float targetZ = static_cast<float>(st->fitZoom);
+                    st->zoomSteps++;
                     if (soak120Mode) {
                         const int sec = static_cast<int>(elapsed / 1000.0);
                         if (sec % 10 == 0 && sec != st->lastSoakSampleSec) {
@@ -523,6 +603,9 @@ int main(int argc, char *argv[]) {
                             }
                         }
                     }
+                    st->zoomEnd = targetZ;
+                    if (targetZ < st->zoomMin) st->zoomMin = targetZ;
+                    if (targetZ > st->zoomMax) st->zoomMax = targetZ;
 
                     if (elapsed >= totalDur) {
                         st->zoomWallMs = elapsed;
@@ -534,6 +617,7 @@ int main(int argc, char *argv[]) {
                 } else if (st->phase == BenchState::HighMagPan) {
                     const double panDur = 2500.0;
                     const double t = std::clamp(elapsed / panDur, 0.0, 1.0);
+                    st->panSteps++;
                     double mx = 0.0, my = 0.0;
                     pdf->getScrollBounds(&mx, &my);
                     const double cx = mx * 0.5;
@@ -580,6 +664,21 @@ int main(int argc, char *argv[]) {
                     st->covSamples++;
                     if (vc < 1.0) st->blankFrames++;
                     else if (vc < 99.99) st->partialFrames++;
+
+                    const uint64_t fbLookups = pdf->lastFallbackLookups();
+                    if (fbLookups > st->maxFallbackLookups) st->maxFallbackLookups = fbLookups;
+                    if (dt > 50.0) {
+                        st->totalSpikes50++;
+                        if (st->spikes50.size() < 25) {
+                            st->spikes50.push_back(BenchState::FrameSpike{
+                                st->phase == BenchState::RunSeq ? "zoom" : "pan",
+                                dt, pdf->lastFrameUpdateMs(), pdf->lastCameraMs(),
+                                pdf->zoom(), pdf->activePyramidLevel(),
+                                fbLookups, pdf->lastFrameUploads(), pdf->pendingQueueDepth(),
+                                win->isActive(), win->isExposed(), win->isVisible()
+                            });
+                        }
+                    }
 
                     st->cameraMs.push_back(pdf->lastCameraMs());
                     st->syncMs.push_back(pdf->lastFrameMs());

@@ -170,11 +170,17 @@ public:
         uint64_t focal25_50 = 0;
         uint64_t focalBelow25 = 0;
         uint64_t focalRegressions = 0;
+        uint64_t focalTrueRegressions = 0;
+        uint64_t focalNaturalZoomDrops = 0;
     };
 
     void getWorkerCaps(int *outMax, int *outNav, int *outCur) const;
     void getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uint64_t *skippedStale) const;
     void getPerfCounters(fv_render_perf_counters *out) const;
+    void getTileAuditStats(fv_tile_audit_stats *out) const;
+    uint64_t lastFallbackLookups() const { return m_lastFallbackLookups.load(); }
+    uint64_t lastFrameUploads() const { return m_lastFrameUploads.load(); }
+    double lastFrameUpdateMs() const { return m_lastFrameMs.load(); }
     TileLifetimeStats getTileLifetimeStats() const;
     ResQualityStats getResQualityStats() const;
     void resetResQualityStats();
@@ -337,6 +343,8 @@ private:
     std::atomic<double> m_lastSharpCoveragePct{0.0};
     std::atomic<double> m_lastFallbackCoveragePct{0.0};
     std::atomic<double> m_lastCameraMs{0.0};
+    std::atomic<uint64_t> m_lastFallbackLookups{0};
+    std::atomic<uint64_t> m_lastFrameUploads{0};
     std::atomic<bool> m_currentViewSharp{false};
     std::atomic<bool> m_hasAnyVisibleContent{false};
     std::atomic<bool> m_baseReady{false};
@@ -347,6 +355,7 @@ private:
     TileLifetimeStats m_lifetime;
     ResQualityStats m_resQuality;
     double m_lastFocalEffRatio = 0.0;
+    double m_lastFocalEffScale = 0.0;
     int m_lastFocalLevel = -999;
     void markTileDisplayed(GpuTileEntry &e, int viewLevel, uint64_t nowNs);
 
