@@ -1,4 +1,4 @@
-name: Build & Publish AppImage
+name: Build & Publish RPM & AppImage
 
 on:
   push:
@@ -10,20 +10,55 @@ permissions:
   contents: write
 
 jobs:
+  rpm:
+    name: Fedora RPM (x86_64)
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            rpm-build cmake ninja-build gcc gcc-c++ pkgconf-pkg-config git \
+            qt6-qtbase-devel qt6-qtdeclarative-devel \
+            mupdf-devel tesseract-devel tesseract-langpack-eng \
+            harfbuzz-devel openjpeg2-devel jbig2dec-devel \
+            libjpeg-turbo-devel gumbo-parser-devel mujs-devel zlib-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Fedora RPM
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          chmod +x scripts/build_rpm.sh
+          ./scripts/build_rpm.sh
+          ls -lh dist/*.rpm
+
+      - name: Upload RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Folvo-Fedora-RPM
+          path: dist/*.rpm
+
   appimage:
+    name: AppImage (x86_64)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build & packaging dependencies
+      - name: Install build & Qt 6 packaging dependencies
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config curl file patchelf squashfs-tools libfuse2t64 \
-            libmupdf-dev mupdf-tools libgtk-4-dev libtesseract-dev tesseract-ocr-eng \
+            build-essential cmake ninja-build pkg-config curl file patchelf squashfs-tools libfuse2t64 \
+            qt6-base-dev qt6-declarative-dev \
+            qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
+            qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtquick-templates \
+            qml6-module-qtqml-workerscript \
+            libmupdf-dev mupdf-tools libtesseract-dev tesseract-ocr-eng \
             libjbig2dec0-dev libmujs-dev libgumbo-dev libopenjp2-7-dev libjpeg-dev \
-            libharfbuzz-dev zlib1g-dev libleptonica-dev libglib2.0-bin
+            libharfbuzz-dev zlib1g-dev libleptonica-dev
 
       - name: Build Folvo-x86_64.AppImage
         run: |
@@ -31,21 +66,44 @@ jobs:
           ./scripts/build_appimage.sh
           ls -lh dist/Folvo-x86_64.AppImage
 
-      - name: Upload AppImage as workflow artifact
+      - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
         with:
           name: Folvo-x86_64-AppImage
           path: dist/Folvo-x86_64.AppImage
 
+  release:
+    name: Publish GitHub Release
+    needs: [rpm, appimage]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download RPM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Folvo-Fedora-RPM
+          path: dist
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Folvo-x86_64-AppImage
+          path: dist
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Folvo {0}', github.ref_name) || 'Folvo (Latest Linux x86_64 AppImage)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Folvo {0}', github.ref_name) || 'Folvo (Latest Fedora RPM & AppImage)' }}
           body: |
-            Automated build of **Folvo** powered by **Folvo Core (`libfolvo`)**.
+            Automated build of **Folvo** (`folvo-qt` Qt 6 Quick GPU Scene Graph + `folvo` CLI) powered by **Folvo Core (`libfolvo`)**.
 
-            ### How to run
+            ### Fedora (RPM)
+            ```bash
+            sudo dnf install ./folvo-*.x86_64.rpm
+            folvo-qt --rhi auto your-file.pdf
+            ```
+
+            ### Universal Linux (AppImage)
             ```bash
             chmod +x Folvo-x86_64.AppImage
             ./Folvo-x86_64.AppImage your-file.pdf
@@ -57,5 +115,7 @@ jobs:
             ./Folvo-x86_64.AppImage --cli info your-file.pdf
             ./Folvo-x86_64.AppImage --cli ocr scanned.pdf --page 1
             ```
-          files: dist/Folvo-x86_64.AppImage
+          files: |
+            dist/*.rpm
+            dist/Folvo-x86_64.AppImage
           make_latest: "true"

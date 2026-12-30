@@ -83,15 +83,27 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for collected requirements, engine compar
 - **Exact final sharpness**: `QSGTexture::Linear` during scaled reprojection, `QSGTexture::Nearest` at exact 1:1 target scale once zoom settles.
 - **Integrated GPU & software fallback**: `--rhi vulkan|opengl|software|auto` (or `FOLVO_RHI_BACKEND`).
 
-### Arch Linux (KDE / Native Qt 6)
+### Primary Packaging: Fedora (RPM) & AppImage
+
+Folvo currently focuses on **RPM (Fedora)** and **AppImage** first (other formats like Arch/Debian will follow later):
 
 ```bash
-cd packaging/arch
-makepkg -si
-folvo-qt path/to/document.pdf
+# Build Fedora RPM locally (on Fedora)
+sudo dnf install rpm-build cmake ninja-build gcc gcc-c++ pkgconf-pkg-config git \
+  qt6-qtbase-devel qt6-qtdeclarative-devel mupdf-devel tesseract-devel \
+  tesseract-langpack-eng harfbuzz-devel openjpeg2-devel jbig2dec-devel \
+  libjpeg-turbo-devel gumbo-parser-devel mujs-devel zlib-devel
+./scripts/build_rpm.sh
+sudo dnf install ./dist/folvo-*.x86_64.rpm
+
+# Build Qt 6 AppImage locally
+./scripts/build_appimage.sh
+./dist/Folvo-x86_64.AppImage path/to/document.pdf
 ```
 
-### Build & Run (CMake + Ninja)
+Prebuilt **RPM** and **AppImage** artifacts are published automatically on push to `main` via GitHub Actions (`.github/workflows/release-appimage.yml`).
+
+### Build & Run from Source (CMake + Ninja)
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DFOLVO_BUILD_QT=ON

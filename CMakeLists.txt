@@ -38,14 +38,22 @@ target_include_directories(folvo_core PUBLIC
 
 target_compile_options(folvo_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+find_library(MUPDF_SHARED_LIB NAMES libmupdf.so HINTS ${MUPDF_LIBRARY_DIRS})
+if(MUPDF_SHARED_LIB)
+    set(FOLVO_MUPDF_LIBS ${MUPDF_LIBRARIES})
+else()
+    set(FOLVO_MUPDF_LIBS ${MUPDF_STATIC_LIBRARIES})
+endif()
+
 target_link_libraries(folvo_core PUBLIC
-    ${MUPDF_STATIC_LIBRARIES}
+    ${FOLVO_MUPDF_LIBS}
     ${HARFBUZZ_LIBRARIES}
     ${TESSERACT_LIBRARIES}
     Threads::Threads
     m
 )
 target_link_directories(folvo_core PUBLIC
+    ${MUPDF_LIBRARY_DIRS}
     ${MUPDF_STATIC_LIBRARY_DIRS}
     ${TESSERACT_LIBRARY_DIRS}
 )
