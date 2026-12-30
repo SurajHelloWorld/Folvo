@@ -283,6 +283,39 @@ static void run_highlight_edit_persistence_test(const char *src_pdf) {
     printf("  [highlight edit]    create/recolor/opacity/move/inc-save(%.2fms)/reopen OK (0 pixel diff)\n", save_ms);
 }
 
+static void run_zoom_scissor_regression_test(const char *path) {
+    fv_config cfg = fv_config_for_tier(FV_TIER_MINIMUM);
+    cfg.skip_initial_probe = true;
+    fv_doc *doc = NULL;
+    CHECK(fv_open(path, NULL, &cfg, &doc) == FV_OK, "open for zoom scissor test");
+
+    /* 2048x2048 pt sheet: at 0.20x -> 410x410 px; at 0.50x -> 1024x1024 px; at 2.0x tile -> 512x512 px */
+    struct { float scale; int x0, y0, x1, y1; const char *label; } cases[] = {
+        { 0.20f,    0,    0,  410,  410, "0.20x full sheet (CAD zoom-out)" },
+        { 0.50f,    0,    0, 1024, 1024, "0.50x full sheet" },
+        { 2.00f, 1536, 1536, 2048, 2048, "2.00x far corner tile" },
+    };
+    for (int i = 0; i < 3; i++) {
+        fv_tile_buf *list_b = NULL, *ref_b = NULL;
+        CHECK(fv_render_page_clipped_exact(doc, 0, cases[i].scale, 0,
+                                           cases[i].x0, cases[i].y0, cases[i].x1, cases[i].y1,
+                                           true, &list_b) == FV_OK, "zoom list render");
+        CHECK(fv_render_page_clipped_exact(doc, 0, cases[i].scale, 0,
+                                           cases[i].x0, cases[i].y0, cases[i].x1, cases[i].y1,
+                                           false, &ref_b) == FV_OK, "zoom direct render");
+        int max_d = 0;
+        int diff = count_diff_pixels(list_b, ref_b, &max_d);
+        if (diff != 0) {
+            fprintf(stderr, "ZOOM SCISSOR DIFF [%s]: diff=%d max_d=%d\n", cases[i].label, diff, max_d);
+        }
+        CHECK(diff == 0 && max_d == 0, "zoom list matches direct render pixel-for-pixel");
+        printf("  [zoom scissor]      %-32s diff=%d max_d=%d\n", cases[i].label, diff, max_d);
+        fv_tile_unref(list_b);
+        fv_tile_unref(ref_b);
+    }
+    fv_close(doc);
+}
+
 int main(int argc, char **argv) {
     const char *kit = argc > 1 ? argv[1] :
         "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/60c03409-849a-4f4b-bf92-77ce81eb7cea/scratch/agent_kit/PDF-Engine-Agent-Kit/layers";
@@ -294,6 +327,7 @@ int main(int argc, char **argv) {
     run_layer_regression(p1, 0, 5);
     run_layer_regression(p10k, 8999, 5);
     run_rapid_20_toggles_session(p10k);
+    run_zoom_scissor_regression_test(p1);
     run_highlight_edit_persistence_test("tests/fixtures/small_extra.pdf");
     printf("ALL %d CHECKS PASSED!\n", g_checks);
     return 0;

@@ -189,7 +189,12 @@ static void process_view_req(fv_session *s, const fv_view_req *req) {
         pix = fz_new_pixmap_with_bbox(s->worker_ctx, fz_device_rgb(s->worker_ctx), bbox, NULL, 1);
         fz_clear_pixmap_with_value(s->worker_ctx, pix, 255);
         dev = fz_new_draw_device(s->worker_ctx, ctm, pix);
-        fz_run_display_list(s->worker_ctx, dl, dev, fz_identity, fz_rect_from_irect(bbox), NULL);
+        fz_matrix inv_ctm;
+        fz_rect scissor = fz_infinite_rect;
+        if (!fz_try_invert_matrix(&inv_ctm, ctm)) {
+            scissor = fz_expand_rect(fz_transform_rect(fz_rect_from_irect(bbox), inv_ctm), 4.0f);
+        }
+        fz_run_display_list(s->worker_ctx, dl, dev, fz_identity, scissor, NULL);
         fz_close_device(s->worker_ctx, dev);
         fz_drop_device(s->worker_ctx, dev);
         dev = NULL;

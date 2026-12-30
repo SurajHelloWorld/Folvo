@@ -102,7 +102,12 @@ static fv_tile_buf *rasterize_bbox(fz_context *tctx, fz_display_list *dl, fz_mat
         pix = fz_new_pixmap_with_bbox(tctx, fz_device_rgb(tctx), bbox, NULL, 1);
         fz_clear_pixmap_with_value(tctx, pix, 255);
         dev = fz_new_draw_device(tctx, ctm, pix);
-        fz_run_display_list(tctx, dl, dev, fz_identity, fz_rect_from_irect(bbox), NULL);
+        fz_matrix inv_ctm;
+        fz_rect scissor = fz_infinite_rect;
+        if (!fz_try_invert_matrix(&inv_ctm, ctm)) {
+            scissor = fz_expand_rect(fz_transform_rect(fz_rect_from_irect(bbox), inv_ctm), 4.0f);
+        }
+        fz_run_display_list(tctx, dl, dev, fz_identity, scissor, NULL);
         fz_close_device(tctx, dev);
         fz_drop_device(tctx, dev);
         dev = NULL;

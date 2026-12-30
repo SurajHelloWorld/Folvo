@@ -83,6 +83,9 @@ typedef struct app_state {
     int drag_page;
     fv_point drag_start;
     fv_point drag_cur;
+    double mouse_x;
+    double mouse_y;
+    bool has_mouse;
 
     /* Active selection */
     int sel_page;
@@ -399,17 +402,27 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         int ty_n = (int)ceil(ph / (double)ts);
         int vty0 = (int)floor((vy0 - py_doc) / (double)ts);
         int vty1 = (int)floor((vy1 - py_doc) / (double)ts);
+        int vtx0 = (int)floor((0.0 - px) / (double)ts);
+        int vtx1 = (int)floor(((double)width - px) / (double)ts);
         if (vty0 < 0) vty0 = 0;
         if (vty1 >= ty_n) vty1 = ty_n - 1;
+        if (vtx0 < 0) vtx0 = 0;
+        if (vtx1 >= tx_n) vtx1 = tx_n - 1;
 
+        int vis_cols = (vtx1 >= vtx0) ? (vtx1 - vtx0 + 1) : 0;
+        int vis_rows = (vty1 >= vty0) ? (vty1 - vty0 + 1) : 0;
         bool any_missing = false;
-        fv_tile_buf **cached = (fv_tile_buf **)calloc((size_t)(tx_n * ty_n), sizeof(*cached));
-        for (int ty = vty0; ty <= vty1; ty++) {
-            for (int tx = 0; tx < tx_n; tx++) {
-                fv_tile_buf *t = fv_tile_get_or_queue(st->doc, p, st->zoom, st->rotation,
-                                                      tx, ty, 2, gen);
-                cached[ty * tx_n + tx] = t;
-                if (!t) any_missing = true;
+        fv_tile_buf **cached = (vis_cols > 0 && vis_rows > 0)
+            ? (fv_tile_buf **)calloc((size_t)(vis_cols * vis_rows), sizeof(*cached))
+            : NULL;
+        if (cached) {
+            for (int ty = vty0; ty <= vty1; ty++) {
+                for (int tx = vtx0; tx <= vtx1; tx++) {
+                    fv_tile_buf *t = fv_tile_get_or_queue(st->doc, p, st->zoom, st->rotation,
+                                                          tx, ty, 2, gen);
+                    cached[(ty - vty0) * vis_cols + (tx - vtx0)] = t;
+                    if (!t) any_missing = true;
+                }
             }
         }
 
@@ -422,17 +435,19 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         }
 
         /* Progressive layer 2: crisp high-res visible tiles */
-        for (int ty = vty0; ty <= vty1; ty++) {
-            for (int tx = 0; tx < tx_n; tx++) {
-                fv_tile_buf *t = cached[ty * tx_n + tx];
-                if (t) {
-                    draw_tile_rgba(cr, t, px + tx * ts, py + ty * ts,
-                                   (double)fv_tile_width(t), (double)fv_tile_height(t), st->dark_mode);
-                    fv_tile_unref(t);
+        if (cached) {
+            for (int ty = vty0; ty <= vty1; ty++) {
+                for (int tx = vtx0; tx <= vtx1; tx++) {
+                    fv_tile_buf *t = cached[(ty - vty0) * vis_cols + (tx - vtx0)];
+                    if (t) {
+                        draw_tile_rgba(cr, t, px + tx * ts, py + ty * ts,
+                                       (double)fv_tile_width(t), (double)fv_tile_height(t), st->dark_mode);
+                        fv_tile_unref(t);
+                    }
                 }
             }
+            free(cached);
         }
-        free(cached);
 
         /* Search match highlights */
         for (int i = 0; i < st->search_count; i++) {
@@ -721,19 +736,63 @@ static void history_back(app_state *st) {
     gtk_widget_queue_draw(st->canvas);
 }
 
-static void set_zoom(app_state *st, float new_zoom) {
-    if (new_zoom < 0.2f) new_zoom = 0.2f;
-    if (new_zoom > 6.0f) new_zoom = 6.0f;
-    if (!st->doc) { st->zoom = new_zoom; return; }
-    int keep_page = st->current_page;
+static void set_zoom_at(app_state *st, float new_zoom, double anchor_x, double anchor_y) {
+    if (new_zoom < 0.05f) new_zoom = 0.05f;
+    if (new_zoom > 16.0f) new_zoom = 16.0f;
+    if (!st->doc || st->layout_count <= 0) { st->zoom = new_zoom; return; }
+
+    float old_zoom = st->zoom > 0.001f ? st->zoom : 1.0f;
+    int vw = gtk_widget_get_width(st->canvas);
+    int vh = gtk_widget_get_height(st->canvas);
+    if (vw < 10) vw = 900;
+    if (vh < 10) vh = 680;
+    if (anchor_x < 0.0 || anchor_x > (double)vw) anchor_x = (double)vw * 0.5;
+    if (anchor_y < 0.0 || anchor_y > (double)vh) anchor_y = (double)vh * 0.5;
+
+    double old_voff = st->vadj ? gtk_adjustment_get_value(st->vadj) : 0.0;
+    double old_doc_y = old_voff + anchor_y;
+    int p = find_page_at_y(st, old_doc_y);
+    if (p < 0) p = 0;
+    if (p >= st->layout_count) p = st->layout_count - 1;
+
+    double old_px = page_x_origin(st, p, (double)vw);
+    double old_py_doc = st->page_y[p];
+    /* Exact unscaled page-space point currently under (anchor_x, anchor_y) */
+    double page_u = (anchor_x - old_px) / (double)old_zoom;
+    double page_v = (old_doc_y - old_py_doc) / (double)old_zoom;
+
     st->zoom = new_zoom;
     rebuild_layout(st);
-    GtkAdjustment *vadj = st->vadj;
-    if (vadj && keep_page >= 0 && keep_page < st->layout_count) {
-        gtk_adjustment_set_value(vadj, st->page_y[keep_page] - PAGE_PAD * 0.5);
+
+    if (st->vadj && p < st->layout_count) {
+        double new_doc_y = st->page_y[p] + page_v * (double)new_zoom;
+        double target_v = new_doc_y - anchor_y;
+        double v_max = gtk_adjustment_get_upper(st->vadj) - gtk_adjustment_get_page_size(st->vadj);
+        if (v_max < 0.0) v_max = 0.0;
+        if (target_v < 0.0) target_v = 0.0;
+        if (target_v > v_max) target_v = v_max;
+        gtk_adjustment_set_value(st->vadj, target_v);
+    }
+    if (st->hadj && p < st->layout_count) {
+        double content_w = st->max_w + PAGE_PAD * 2.0;
+        double base = content_w > (double)vw ? content_w : (double)vw;
+        double new_page_left = (base - st->page_w[p]) * 0.5;
+        double new_doc_x = new_page_left + page_u * (double)new_zoom;
+        double target_h = new_doc_x - anchor_x;
+        double h_max = gtk_adjustment_get_upper(st->hadj) - gtk_adjustment_get_page_size(st->hadj);
+        if (h_max < 0.0) h_max = 0.0;
+        if (target_h < 0.0) target_h = 0.0;
+        if (target_h > h_max) target_h = h_max;
+        gtk_adjustment_set_value(st->hadj, target_h);
     }
     update_page_indicators(st);
     gtk_widget_queue_draw(st->canvas);
+}
+
+static void set_zoom(app_state *st, float new_zoom) {
+    int vw = st->canvas ? gtk_widget_get_width(st->canvas) : 900;
+    int vh = st->canvas ? gtk_widget_get_height(st->canvas) : 680;
+    set_zoom_at(st, new_zoom, (double)vw * 0.5, (double)vh * 0.5);
 }
 
 static void fit_width(app_state *st) {
@@ -1291,12 +1350,26 @@ static void on_canvas_resize(GtkDrawingArea *area, int width, int height, gpoint
     update_scroll_adjustments(st);
 }
 
+static void on_pointer_motion(GtkEventControllerMotion *ctrl, double x, double y, gpointer ud) {
+    (void)ctrl;
+    app_state *st = (app_state *)ud;
+    st->mouse_x = x;
+    st->mouse_y = y;
+    st->has_mouse = true;
+}
+
 static gboolean on_wheel_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer ud) {
     app_state *st = (app_state *)ud;
     GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(ctrl));
     if (state & GDK_CONTROL_MASK) {
-        if (dy < 0) set_zoom(st, st->zoom * 1.10f);
-        else if (dy > 0) set_zoom(st, st->zoom / 1.10f);
+        double vw = (double)gtk_widget_get_width(st->canvas);
+        double vh = (double)gtk_widget_get_height(st->canvas);
+        double ax = st->has_mouse ? st->mouse_x : vw * 0.5;
+        double ay = st->has_mouse ? st->mouse_y : vh * 0.5;
+        float factor = (float)pow(1.12, -dy);
+        if (factor < 0.7f) factor = 0.7f;
+        if (factor > 1.4f) factor = 1.4f;
+        set_zoom_at(st, st->zoom * factor, ax, ay);
         return TRUE;
     }
     if (st->vadj && fabs(dy) > 0.001) {
@@ -1308,15 +1381,17 @@ static gboolean on_wheel_scroll(GtkEventControllerScroll *ctrl, double dx, doubl
     return TRUE;
 }
 
-static void on_window_close(GtkWindow *w, gpointer ud) {
+static gboolean on_window_close(GtkWindow *w, gpointer ud) {
     (void)w;
     app_state *st = (app_state *)ud;
     if (st->doc) {
         fv_state_save(st->current_path, st->current_page, st->zoom, st->rotation, st->dark_mode);
         clear_search(st);
+        fv_render_begin_frame(st->doc); /* immediately mark queued jobs stale so shutdown is fast */
         fv_close(st->doc);
         st->doc = NULL;
     }
+    return FALSE; /* CRITICAL: FALSE allows GTK4 to destroy the window and exit cleanly! */
 }
 
 static void register_actions(app_state *st) {
@@ -1531,6 +1606,10 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     GtkEventController *wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
     g_signal_connect(wheel, "scroll", G_CALLBACK(on_wheel_scroll), st);
     gtk_widget_add_controller(st->canvas, wheel);
+
+    GtkEventController *motion = gtk_event_controller_motion_new();
+    g_signal_connect(motion, "motion", G_CALLBACK(on_pointer_motion), st);
+    gtk_widget_add_controller(st->canvas, motion);
 
     gtk_paned_set_end_child(GTK_PANED(st->paned), st->scroll);
     gtk_box_append(GTK_BOX(vbox), st->paned);
