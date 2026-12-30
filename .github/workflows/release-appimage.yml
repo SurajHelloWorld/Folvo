@@ -73,10 +73,36 @@ jobs:
           path: dist/Folvo-x86_64.AppImage
 
   release:
-    name: Publish GitHub Release
+    name: Publish Alpha Release
     needs: [rpm, appimage]
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag & title
+        id: meta
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            TITLE="Folvo ${TAG}"
+            PRERELEASE="false"
+            if [[ "$TAG" == *alpha* || "$TAG" == *beta* || "$TAG" == *rc* ]]; then
+              PRERELEASE="true"
+            fi
+          else
+            VER="$(awk '/^Version:/ {print $2}' packaging/rpm/folvo.spec)"
+            REL="$(awk '/^Release:/ {print $2}' packaging/rpm/folvo.spec | sed 's/%{?dist}//')"
+            TAG="v${VER}-alpha.${REL}"
+            TITLE="Folvo ${TAG}"
+            PRERELEASE="true"
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Download RPM artifact
         uses: actions/download-artifact@v4
         with:
@@ -89,18 +115,25 @@ jobs:
           name: Folvo-x86_64-AppImage
           path: dist
 
+      - name: Keep only main RPM (exclude debuginfo/debugsource)
+        run: |
+          rm -f dist/*-debuginfo-*.rpm dist/*-debugsource-*.rpm
+          ls -lh dist/
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Folvo {0}', github.ref_name) || 'Folvo (Latest Fedora RPM & AppImage)' }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
           body: |
-            Automated build of **Folvo** (`folvo-qt` Qt 6 Quick GPU Scene Graph + `folvo` CLI) powered by **Folvo Core (`libfolvo`)**.
+            Alpha build **${{ steps.meta.outputs.tag }}** (`${{ steps.meta.outputs.sha }}`) of **Folvo** (`folvo-qt` Qt 6 Quick GPU Scene Graph + `folvo` CLI) powered by **Folvo Core (`libfolvo`)**.
 
             ### Fedora (RPM)
             ```bash
             sudo dnf install ./folvo-*.x86_64.rpm
-            folvo-qt --rhi auto your-file.pdf
+            QT_QPA_PLATFORM=wayland QSG_RENDER_LOOP=threaded folvo-qt --rhi vulkan your-file.pdf
             ```
 
             ### Universal Linux (AppImage)
@@ -113,9 +146,7 @@ jobs:
 
             # CLI mode:
             ./Folvo-x86_64.AppImage --cli info your-file.pdf
-            ./Folvo-x86_64.AppImage --cli ocr scanned.pdf --page 1
             ```
           files: |
             dist/*.rpm
             dist/Folvo-x86_64.AppImage
-          make_latest: "true"
