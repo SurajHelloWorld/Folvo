@@ -28,6 +28,7 @@ typedef struct app_state {
     GtkWidget *sidebar;
     GtkWidget *outline_list;
     GtkWidget *annot_list;
+    GtkWidget *layer_list;
     GtkWidget *scroll;
     GtkWidget *canvas;
     GtkWidget *vscrollbar;
@@ -113,6 +114,7 @@ static void rebuild_layout(app_state *st);
 static void update_status(app_state *st, const char *msg);
 static void refresh_outline(app_state *st);
 static void refresh_annots(app_state *st);
+static void refresh_layers(app_state *st);
 static void jump_to_page(app_state *st, int page, bool record_history);
 static void open_file_path(app_state *st, const char *path, const char *pw);
 static void update_perf_hud(app_state *st);
@@ -810,6 +812,47 @@ static void refresh_outline(app_state *st) {
     }
 }
 
+static void on_layer_toggled(GtkCheckButton *btn, gpointer ud) {
+    app_state *st = (app_state *)ud;
+    if (!st->doc) return;
+    int lid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "fv-lid"));
+    bool active = gtk_check_button_get_active(btn);
+    uint64_t rev = 0, hash = 0;
+    if (fv_layer_set_enabled(st->doc, lid, active, &rev, &hash) == FV_OK) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Layer #%d %s (rev %llu)", lid, active ? "ON" : "OFF", (unsigned long long)rev);
+        update_status(st, msg);
+        gtk_widget_queue_draw(st->canvas);
+    }
+}
+
+static void refresh_layers(app_state *st) {
+    if (!st->layer_list) return;
+    clear_listbox(st->layer_list);
+    if (!st->doc) return;
+    fv_layer_info *layers = NULL;
+    int n = 0;
+    if (fv_get_layers(st->doc, &layers, &n) == FV_OK && n > 0) {
+        for (int i = 0; i < n; i++) {
+            const char *nm = (layers[i].name && layers[i].name[0]) ? layers[i].name : "(unnamed layer)";
+            GtkWidget *cb = gtk_check_button_new_with_label(nm);
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(cb), layers[i].enabled);
+            g_object_set_data(G_OBJECT(cb), "fv-lid", GINT_TO_POINTER(layers[i].id));
+            g_signal_connect(cb, "toggled", G_CALLBACK(on_layer_toggled), st);
+            gtk_widget_set_margin_start(cb, 6);
+            gtk_widget_set_margin_end(cb, 6);
+            gtk_widget_set_margin_top(cb, 2);
+            gtk_widget_set_margin_bottom(cb, 2);
+            gtk_list_box_append(GTK_LIST_BOX(st->layer_list), cb);
+        }
+        fv_free_layers(layers, n);
+    } else {
+        GtkWidget *lbl = gtk_label_new("(No PDF layers)");
+        gtk_widget_set_margin_top(lbl, 12);
+        gtk_list_box_append(GTK_LIST_BOX(st->layer_list), lbl);
+    }
+}
+
 static void on_del_annot_clicked(GtkButton *btn, gpointer ud) {
     app_state *st = (app_state *)ud;
     int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "fv-aidx"));
@@ -995,6 +1038,7 @@ static void open_file_path(app_state *st, const char *path, const char *pw) {
 
     rebuild_layout(st);
     refresh_outline(st);
+    refresh_layers(st);
     jump_to_page(st, saved_page, false);
     if (st->show_perf) update_perf_hud(st);
 }
@@ -1452,6 +1496,12 @@ static void on_activate(GtkApplication *app, gpointer ud) {
     GtkWidget *an_sc = gtk_scrolled_window_new();
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(an_sc), st->annot_list);
     gtk_notebook_append_page(GTK_NOTEBOOK(st->sidebar), an_sc, gtk_label_new("Notes"));
+
+    st->layer_list = gtk_list_box_new();
+    GtkWidget *ly_sc = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(ly_sc), st->layer_list);
+    gtk_notebook_append_page(GTK_NOTEBOOK(st->sidebar), ly_sc, gtk_label_new("Layers"));
+
     gtk_widget_set_visible(st->sidebar, FALSE);
     gtk_paned_set_start_child(GTK_PANED(st->paned), st->sidebar);
 
