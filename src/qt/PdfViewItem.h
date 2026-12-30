@@ -46,6 +46,31 @@ class PdfViewItem : public QQuickItem {
     Q_PROPERTY(bool hasDocument READ hasDocument NOTIFY documentChanged)
 
 public:
+    struct TileKey {
+        int page = -1;
+        int rotation = 0;
+        int scaleQ = 0; /* quantized sqrt(2) pyramid level scale * 1000 */
+        int tx = 0;
+        int ty = 0;
+        uint64_t contentRev = 0;
+        bool dark = false;
+
+        bool operator==(const TileKey &o) const {
+            return page == o.page && rotation == o.rotation && scaleQ == o.scaleQ &&
+                   tx == o.tx && ty == o.ty && contentRev == o.contentRev && dark == o.dark;
+        }
+    };
+
+    struct BaseKey {
+        int page = -1;
+        int rotation = 0;
+        bool dark = false;
+
+        bool operator==(const BaseKey &o) const {
+            return page == o.page && rotation == o.rotation && dark == o.dark;
+        }
+    };
+
     explicit PdfViewItem(QQuickItem *parent = nullptr);
     ~PdfViewItem() override;
 
@@ -59,6 +84,7 @@ public:
     bool showPerf() const { return m_showPerf; }
     int gpuBudgetMB() const { return m_gpuBudgetMB; }
     qint64 gpuUsedBytes() const { return static_cast<qint64>(m_gpuUsedBytes.load()); }
+    qint64 baseUsedBytes() const { return static_cast<qint64>(m_baseUsedBytes.load()); }
     qint64 uploadBytesTotal() const { return static_cast<qint64>(m_uploadBytesTotal.load()); }
     qint64 uploadCountTotal() const { return static_cast<qint64>(m_uploadCountTotal.load()); }
     QString activeBackend() const { return m_activeBackend; }
@@ -98,12 +124,16 @@ public:
     Q_INVOKABLE void duplicateCurrentPage();
     Q_INVOKABLE void insertBlankPage();
 
-    /* Benchmark / telemetry helpers (also usable from C++ harness) */
+    /* Benchmark / validation helpers */
     bool isCurrentViewSharp() const { return m_currentViewSharp.load(); }
     bool isAnyContentVisible() const { return m_hasAnyVisibleContent.load(); }
-    double sharpCoveragePct() const { return m_lastSharpCoveragePct.load(); }
+    bool isBaseReady() const { return m_baseReady.load(); }
+    double validCoveragePct() const { return m_lastValidCoveragePct.load(); }
+    double nativeCoveragePct() const { return m_lastSharpCoveragePct.load(); }
+    double fallbackCoveragePct() const { return m_lastFallbackCoveragePct.load(); }
     double lastCameraMs() const { return m_lastCameraMs.load(); }
     int tileSize() const { return m_tileSize; }
+    int activePyramidLevel() const { return m_pyramidLevel; }
     int pendingQueueDepth() const;
     double lastFrameMs() const { return m_lastFrameMs.load(); }
     double lastOverdrawRatio() const { return m_lastOverdrawRatio.load(); }
@@ -113,9 +143,16 @@ public:
     uint64_t cacheHitsTotal() const { return m_gpuHitsTotal.load(); }
     QString gpuDevice() const { return m_gpuDevice; }
     void getWorkerCaps(int *outMax, int *outNav, int *outCur) const;
+    void getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uint64_t *skippedStale) const;
     void setNavMode(bool navigating);
+    void setHighResSuspended(bool suspended);
+    bool isHighResSuspended() const { return m_highResSuspended.load(); }
     void getScrollBounds(double *outMaxX, double *outMaxY) const;
     void scrollToAbs(double x, double y);
+    void getPageSizePt(int page, double *outW, double *outH) const;
+    void getPageCenterPt(int page, double *outCx, double *outCy) const;
+    void setZoomAnchoredToPagePoint(int page, float newZoom, double ptX, double ptY);
+    double measureAnchorDriftPx(int page, double ptX, double ptY) const;
     void resetUploadCounters();
     void forceZoomSettleNow();
     void setZoomImmediate(float newZoom, double anchorX, double anchorY);
@@ -145,57 +182,37 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
 
-public:
-    struct TileKey {
-        int page = -1;
-        int rotation = 0;
-        int scaleQ = 0; /* lround(scale * 1000), 0 for preview */
-        int tx = 0;
-        int ty = 0;
-        uint64_t layerRev = 0;
-        bool dark = false;
-        bool isPreview = false;
-
-        bool operator==(const TileKey &o) const {
-            return page == o.page && rotation == o.rotation && scaleQ == o.scaleQ &&
-                   tx == o.tx && ty == o.ty && layerRev == o.layerRev &&
-                   dark == o.dark && isPreview == o.isPreview;
-        }
-    };
-
 private slots:
     void onZoomSettled();
     void updatePerfHud();
     void onSceneGraphInvalidated();
 
 private:
-
-    friend inline size_t qHash(const TileKey &k, size_t seed = 0) {
-        size_t h = qHash(k.page, seed);
-        h ^= qHash(k.rotation, seed + 1) * 0x9e3779b97f4a7c15ULL;
-        h ^= qHash(k.scaleQ, seed + 2) * 0xbf58476d1ce4e5b9ULL;
-        h ^= qHash(k.tx, seed + 3) * 0x94d049bb133111ebULL;
-        h ^= qHash(k.ty, seed + 4) * 0x2545f4914f6cdd1dULL;
-        h ^= qHash(k.layerRev, seed + 5);
-        h ^= (k.dark ? 1u : 0u) | (k.isPreview ? 2u : 0u);
-        return h;
-    }
-
     struct GpuTileEntry {
         QSGTexture *texture = nullptr;
         size_t gpuBytes = 0;
         int width = 0;
         int height = 0;
         float scale = 1.0f;
+        int level = 0;
         int page = -1;
         int rotation = 0;
         int tx = 0;
         int ty = 0;
-        uint64_t layerRev = 0;
+        uint64_t contentRev = 0;
         bool dark = false;
-        bool isPreview = false;
         uint64_t lastUsedTick = 0;
         bool usedThisFrame = false;
+    };
+
+    struct BaseEntry {
+        QSGTexture *texture = nullptr;
+        size_t gpuBytes = 0;
+        int targetW = 0;
+        int width = 0;
+        int height = 0;
+        uint64_t contentRev = 0;
+        bool dark = false;
     };
 
     void rebuildLayout();
@@ -210,6 +227,8 @@ private:
     void setZoomAt(float newZoom, double anchorX, double anchorY);
     static void onTileReadyStatic(fv_doc *doc, int page, void *ud);
     static QString backendNameFromWindow(QQuickWindow *win);
+    static int choosePyramidLevel(float zoom, int prevLevel);
+    static float pyramidScaleForLevel(int level);
 
     QSGTexture *uploadTileToGpu(fv_tile_buf *buf, bool dark, size_t *outBytes, int *outW, int *outH);
     void evictGpuPoolIfNeeded(size_t budgetBytes);
@@ -222,6 +241,7 @@ private:
     int m_pageCount = 0;
     int m_currentPage = 0;
     float m_zoom = 1.0f;
+    int m_pyramidLevel = 0;
     int m_rotation = 0;
     bool m_darkMode = false;
     bool m_showPerf = false;
@@ -237,6 +257,8 @@ private:
     double m_maxW = 0.0;
     double m_scrollX = 0.0;
     double m_scrollY = 0.0;
+    double m_velX = 0.0;
+    double m_velY = 0.0;
 
     QPointF m_lastMouse{0, 0};
     bool m_panning = false;
@@ -244,14 +266,18 @@ private:
     double m_panStartScrollX = 0.0;
     double m_panStartScrollY = 0.0;
 
-    /* GPU-resident texture pool (accessed strictly on the Scene Graph render thread) */
+    /* Protected permanent base representation pool (NOT evicted by ordinary LRU) */
+    QHash<BaseKey, BaseEntry> m_basePool;
+    /* High-resolution LRU tile pyramid pool (strictly bounded by m_gpuBudgetMB) */
     QHash<TileKey, GpuTileEntry> m_gpuPool;
     int m_gpuBudgetMB = 256;
     std::atomic<bool> m_clearGpuPending{false};
+    std::atomic<bool> m_highResSuspended{false};
     uint64_t m_tick = 0;
 
     /* Telemetry counters */
     std::atomic<uint64_t> m_gpuUsedBytes{0};
+    std::atomic<uint64_t> m_baseUsedBytes{0};
     std::atomic<uint64_t> m_gpuTileCount{0};
     std::atomic<uint64_t> m_uploadBytesTotal{0};
     std::atomic<uint64_t> m_uploadCountTotal{0};
@@ -260,10 +286,13 @@ private:
     std::atomic<uint64_t> m_frameCount{0};
     std::atomic<double> m_lastFrameMs{0.0};
     std::atomic<double> m_lastOverdrawRatio{0.0};
+    std::atomic<double> m_lastValidCoveragePct{0.0};
     std::atomic<double> m_lastSharpCoveragePct{0.0};
+    std::atomic<double> m_lastFallbackCoveragePct{0.0};
     std::atomic<double> m_lastCameraMs{0.0};
     std::atomic<bool> m_currentViewSharp{false};
     std::atomic<bool> m_hasAnyVisibleContent{false};
+    std::atomic<bool> m_baseReady{false};
     QString m_activeBackend = QStringLiteral("auto");
     QString m_gpuDevice = QStringLiteral("unknown");
 
@@ -286,3 +315,21 @@ private:
     int m_searchIdx = -1;
     QString m_searchStatus;
 };
+
+inline size_t qHash(const PdfViewItem::TileKey &k, size_t seed = 0) {
+    size_t h = qHash(k.page, seed);
+    h ^= qHash(k.rotation, seed + 1) * 0x9e3779b97f4a7c15ULL;
+    h ^= qHash(k.scaleQ, seed + 2) * 0xbf58476d1ce4e5b9ULL;
+    h ^= qHash(k.tx, seed + 3) * 0x94d049bb133111ebULL;
+    h ^= qHash(k.ty, seed + 4) * 0x2545f4914f6cdd1dULL;
+    h ^= qHash(k.contentRev, seed + 5);
+    h ^= (k.dark ? 1u : 0u);
+    return h;
+}
+
+inline size_t qHash(const PdfViewItem::BaseKey &k, size_t seed = 0) {
+    size_t h = qHash(k.page, seed);
+    h ^= qHash(k.rotation, seed + 1) * 0x9e3779b97f4a7c15ULL;
+    h ^= (k.dark ? 1u : 0u);
+    return h;
+}

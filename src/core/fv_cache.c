@@ -169,9 +169,13 @@ void fv_tile_cache_put(fv_tile_cache *c, const fv_tile_key *k, fv_tile_buf *buf)
         e = e->hash_next;
     }
 
-    /* Evict LRU until within budget */
-    while (c->used_bytes + buf->byte_size > c->budget_bytes && c->lru_tail) {
+    /* Evict LRU non-base tiles until within budget; protect base previews (scale_q == 0) */
+    while (c->used_bytes + buf->byte_size > c->budget_bytes) {
         fv_tile_entry *victim = c->lru_tail;
+        while (victim && victim->key.scale_q == 0) {
+            victim = victim->lru_prev;
+        }
+        if (!victim) break;
         tile_lru_remove(c, victim);
         tile_hash_remove(c, victim);
         c->used_bytes -= victim->buf->byte_size;

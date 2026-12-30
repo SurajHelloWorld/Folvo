@@ -242,6 +242,9 @@ struct fv_doc {
     pthread_mutex_t search_mu;
     pthread_t search_thread;
     bool search_running;
+    _Atomic uint64_t useful_render_us;
+    _Atomic uint64_t wasted_render_us;
+    _Atomic uint64_t skipped_stale_jobs;
     _Atomic uint64_t search_gen;
 
     /* Background trigram index */

@@ -24,24 +24,37 @@
 
 static constexpr double kPageGap = 14.0;
 static constexpr double kPagePad = 24.0;
+static constexpr int kMinPyramidLevel = -6;  /* 0.125x */
+static constexpr int kMaxPyramidLevel = 10;  /* 32.0x  */
+static constexpr int kFastBaseWidth = 512;
+static constexpr int kHiBaseWidth = 1280;
+static constexpr int kMaxRefinementPerMotionFrame = 2;
 
 namespace {
 
-/* Custom Scene Graph root holding persistent transform/background nodes.
- * Textures are owned by PdfViewItem::m_gpuPool (setOwnsTexture(false)),
+/* Persistent Scene Graph node per visible page.
+ * Layer order (bottom -> top) inside QSGTransformNode (page-point -> viewport px):
+ *   1. shadow & paper background
+ *   2. baseNode      (ALWAYS-AVAILABLE permanent GPU-resident base representation)
+ *   3. fallbackLayer (coarsest -> finest cached sqrt(2) pyramid levels)
+ *   4. exactLayer    (target pyramid level tiles)
+ *   5. searchLayer   (search highlights)
+ * Textures are owned by PdfViewItem::m_basePool / m_gpuPool (setOwnsTexture(false)),
  * so detaching or rebuilding a node never destroys resident GPU textures. */
 struct PageNodes {
-    QSGTransformNode *root = nullptr;       /* page-point space -> viewport pixels */
+    QSGTransformNode *root = nullptr;
     QSGSimpleRectNode *shadow = nullptr;
     QSGSimpleRectNode *paper = nullptr;
-    QSGNode *exactLayer = nullptr;
+    QSGSimpleTextureNode *baseNode = nullptr;
     QSGNode *fallbackLayer = nullptr;
+    QSGNode *exactLayer = nullptr;
     QSGNode *searchLayer = nullptr;
     uint64_t lastNodeKey = 0;
     bool lastAllExact = false;
-    bool lastZoomSettling = false;
+    bool lastMotion = false;
     bool nodesValid = false;
     bool lastSharp = false;
+    bool lastHasBase = false;
     QVector<PdfViewItem::TileKey> pinnedKeys;
 };
 
@@ -78,11 +91,33 @@ struct SceneRoot : public QSGNode {
         pn.searchLayer = new QSGNode();
         pn.root->appendChildNode(pn.shadow);
         pn.root->appendChildNode(pn.paper);
+        /* baseNode is inserted right after paper once a base texture is GPU-ready */
         pn.root->appendChildNode(pn.fallbackLayer);
         pn.root->appendChildNode(pn.exactLayer);
         pn.root->appendChildNode(pn.searchLayer);
         pagesGroup->appendChildNode(pn.root);
         return pages.insert(page, pn).value();
+    }
+
+    void setBaseTexture(PageNodes &pn, QSGTexture *tex, double ptW, double ptH) {
+        if (!tex) {
+            if (pn.baseNode) {
+                pn.root->removeChildNode(pn.baseNode);
+                delete pn.baseNode;
+                pn.baseNode = nullptr;
+            }
+            return;
+        }
+        if (!pn.baseNode) {
+            pn.baseNode = new QSGSimpleTextureNode();
+            pn.baseNode->setOwnsTexture(false);
+            pn.baseNode->setFiltering(QSGTexture::Linear);
+            pn.root->insertChildNodeAfter(pn.baseNode, pn.paper);
+        }
+        if (pn.baseNode->texture() != tex) {
+            pn.baseNode->setTexture(tex);
+        }
+        pn.baseNode->setRect(QRectF(0.0, 0.0, ptW, ptH));
     }
 
     void removePagesNotIn(const QVector<int> &keep) {
@@ -110,7 +145,7 @@ static inline int quantizeScale(float scale) {
     return std::max(1, static_cast<int>(std::lround(scale * 1000.0f)));
 }
 
-static inline uint64_t hashSubmitState(int firstP, int lastP, int zoomQ, int rot, uint64_t layerRev,
+static inline uint64_t hashSubmitState(int firstP, int lastP, int zoomQ, int rot, uint64_t contentRev,
                                        int tx0, int ty0, int tx1, int ty1) {
     uint64_t h = 1469598103934665603ULL;
     auto mix = [&](uint64_t v) {
@@ -121,7 +156,7 @@ static inline uint64_t hashSubmitState(int firstP, int lastP, int zoomQ, int rot
     mix(static_cast<uint64_t>(lastP));
     mix(static_cast<uint64_t>(zoomQ));
     mix(static_cast<uint64_t>(rot));
-    mix(layerRev);
+    mix(contentRev);
     mix(static_cast<uint64_t>(tx0));
     mix(static_cast<uint64_t>(ty0));
     mix(static_cast<uint64_t>(tx1));
@@ -130,6 +165,24 @@ static inline uint64_t hashSubmitState(int firstP, int lastP, int zoomQ, int rot
 }
 
 } // namespace
+
+/* Sparse sqrt(2) pyramid level selection with hysteresis to avoid thrashing */
+float PdfViewItem::pyramidScaleForLevel(int level) {
+    return static_cast<float>(std::pow(2.0, static_cast<double>(level) * 0.5));
+}
+
+int PdfViewItem::choosePyramidLevel(float zoom, int prevLevel) {
+    const float z = std::max(0.05f, zoom);
+    /* log_{sqrt(2)}(z) = 2 * log2(z) */
+    const double exactLvl = 2.0 * std::log2(static_cast<double>(z));
+    /* Use ceil-biased target so scaled pyramid tiles are never noticeably softer than screen,
+     * with +/-0.12 hysteresis band around switching thresholds. */
+    const double prevD = static_cast<double>(std::clamp(prevLevel, kMinPyramidLevel, kMaxPyramidLevel));
+    if (exactLvl >= prevD - 0.12 && exactLvl <= prevD + 0.12) {
+        return std::clamp(prevLevel, kMinPyramidLevel, kMaxPyramidLevel);
+    }
+    return std::clamp(static_cast<int>(std::ceil(exactLvl - 0.08)), kMinPyramidLevel, kMaxPyramidLevel);
+}
 
 PdfViewItem::PdfViewItem(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
@@ -179,6 +232,14 @@ void PdfViewItem::clearGpuPoolImmediate() {
     m_gpuPool.clear();
     m_gpuUsedBytes.store(0);
     m_gpuTileCount.store(0);
+
+    for (auto &entry : m_basePool) {
+        delete entry.texture;
+        entry.texture = nullptr;
+    }
+    m_basePool.clear();
+    m_baseUsedBytes.store(0);
+    m_baseReady.store(false);
 }
 
 void PdfViewItem::scheduleGpuClear() {
@@ -204,6 +265,12 @@ void PdfViewItem::resetUploadCounters() {
 void PdfViewItem::forceZoomSettleNow() {
     m_zoomTimer.stop();
     m_zoomSettling = false;
+    if (m_doc) fv_render_set_nav_mode(m_doc, false);
+    update();
+}
+
+void PdfViewItem::setHighResSuspended(bool suspended) {
+    m_highResSuspended.store(suspended);
     update();
 }
 
@@ -224,6 +291,10 @@ void PdfViewItem::getWorkerCaps(int *outMax, int *outNav, int *outCur) const {
     fv_render_get_worker_caps(m_doc, outMax, outNav, outCur);
 }
 
+void PdfViewItem::getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uint64_t *skippedStale) const {
+    fv_render_get_efficiency_stats(m_doc, usefulUs, wastedUs, skippedStale);
+}
+
 void PdfViewItem::setNavMode(bool navigating) {
     if (m_doc) fv_render_set_nav_mode(m_doc, navigating);
 }
@@ -239,6 +310,8 @@ void PdfViewItem::getScrollBounds(double *outMaxX, double *outMaxY) const {
 void PdfViewItem::scrollToAbs(double x, double y) {
     QElapsedTimer t;
     t.start();
+    m_velX = x - m_scrollX;
+    m_velY = y - m_scrollY;
     m_scrollX = x;
     m_scrollY = y;
     clampScroll();
@@ -246,16 +319,67 @@ void PdfViewItem::scrollToAbs(double x, double y) {
     update();
 }
 
+void PdfViewItem::getPageSizePt(int page, double *outW, double *outH) const {
+    if (page < 0 || page >= m_pagePtW.size()) {
+        if (outW) *outW = 0.0;
+        if (outH) *outH = 0.0;
+        return;
+    }
+    if (outW) *outW = m_pagePtW[page];
+    if (outH) *outH = m_pagePtH[page];
+}
+
+void PdfViewItem::getPageCenterPt(int page, double *outCx, double *outCy) const {
+    double pw = 0.0, ph = 0.0;
+    getPageSizePt(page, &pw, &ph);
+    if (outCx) *outCx = pw * 0.5;
+    if (outCy) *outCy = ph * 0.5;
+}
+
+void PdfViewItem::setZoomAnchoredToPagePoint(int page, float newZoom, double ptX, double ptY) {
+    if (!m_doc || page < 0 || page >= m_pageY.size()) return;
+    QElapsedTimer t;
+    t.start();
+    newZoom = std::clamp(newZoom, 0.05f, 32.0f);
+    m_zoom = newZoom;
+    m_pyramidLevel = choosePyramidLevel(m_zoom, m_pyramidLevel);
+    rebuildLayout();
+
+    const double vw = width() > 10 ? width() : 900.0;
+    const double vh = height() > 10 ? height() : 680.0;
+    const double contentW = std::max(vw, m_maxW + kPagePad * 2.0);
+    const double pageLeft = (contentW - m_pageW[page]) * 0.5;
+    const double docX = pageLeft + ptX * m_zoom;
+    const double docY = m_pageY[page] + ptY * m_zoom;
+    m_scrollX = docX - vw * 0.5;
+    m_scrollY = docY - vh * 0.5;
+    clampScroll();
+    m_lastCameraMs.store(t.nsecsElapsed() / 1e6);
+    emit zoomChanged();
+    update();
+}
+
+double PdfViewItem::measureAnchorDriftPx(int page, double ptX, double ptY) const {
+    if (!m_doc || page < 0 || page >= m_pageY.size()) return 0.0;
+    const double vw = width() > 10 ? width() : 900.0;
+    const double vh = height() > 10 ? height() : 680.0;
+    const double screenX = pageXOrigin(page, vw) + ptX * m_zoom;
+    const double screenY = (m_pageY[page] - m_scrollY) + ptY * m_zoom;
+    const double dx = screenX - vw * 0.5;
+    const double dy = screenY - vh * 0.5;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
 QString PdfViewItem::backendNameFromWindow(QQuickWindow *win) {
     if (!win || !win->rendererInterface()) return QStringLiteral("unknown");
     switch (win->rendererInterface()->graphicsApi()) {
-        case QSGRendererInterface::Vulkan:   return QStringLiteral("Vulkan");
-        case QSGRendererInterface::OpenGL:   return QStringLiteral("OpenGL");
-        case QSGRendererInterface::Software: return QStringLiteral("Software");
+        case QSGRendererInterface::Vulkan:     return QStringLiteral("Vulkan");
+        case QSGRendererInterface::OpenGL:     return QStringLiteral("OpenGL");
+        case QSGRendererInterface::Software:   return QStringLiteral("Software");
         case QSGRendererInterface::Direct3D11: return QStringLiteral("D3D11");
-        case QSGRendererInterface::Metal:    return QStringLiteral("Metal");
-        case QSGRendererInterface::Null:     return QStringLiteral("Null");
-        default:                             return QStringLiteral("Unknown");
+        case QSGRendererInterface::Metal:      return QStringLiteral("Metal");
+        case QSGRendererInterface::Null:       return QStringLiteral("Null");
+        default:                               return QStringLiteral("Unknown");
     }
 }
 
@@ -296,7 +420,6 @@ QSGTexture *PdfViewItem::uploadTileToGpu(fv_tile_buf *buf, bool dark,
         fv_invert_rgba_buf(inv.bits(), w, h, static_cast<int>(inv.bytesPerLine()));
         tex = window()->createTextureFromImage(inv, QQuickWindow::TextureIsOpaque);
     } else {
-        /* Zero-copy QImage view over libfolvo RGBA8888 buffer; uploaded once to GPU */
         const QImage view(fv_tile_pixels(buf), w, h, stride, QImage::Format_RGBA8888);
         tex = window()->createTextureFromImage(view, QQuickWindow::TextureIsOpaque);
     }
@@ -376,13 +499,16 @@ bool PdfViewItem::openFile(const QString &pathOrUrl, const QString &password) {
     m_layerRev = 0;
     m_lastSubmitKey = 0;
     m_currentViewSharp.store(false);
+    m_hasAnyVisibleContent.store(false);
+    m_baseReady.store(false);
+    m_highResSuspended.store(false);
 
     int savedPage = 0, savedRot = 0;
     float savedZoom = 1.0f;
     bool savedDark = false;
     if (fv_state_load(pBytes.constData(), &savedPage, &savedZoom, &savedRot, &savedDark)) {
         m_currentPage = std::clamp(savedPage, 0, std::max(0, m_pageCount - 1));
-        m_zoom = std::clamp(savedZoom, 0.05f, 16.0f);
+        m_zoom = std::clamp(savedZoom, 0.05f, 32.0f);
         m_rotation = savedRot;
         m_darkMode = savedDark;
         emit darkModeChanged();
@@ -391,6 +517,7 @@ bool PdfViewItem::openFile(const QString &pathOrUrl, const QString &password) {
         m_rotation = 0;
         m_zoom = 1.0f;
     }
+    m_pyramidLevel = choosePyramidLevel(m_zoom, 0);
 
     rebuildLayout();
     if (!fv_state_load(pBytes.constData(), nullptr, nullptr, nullptr, nullptr) && m_pageCount > 0 && width() > 100) {
@@ -429,6 +556,8 @@ void PdfViewItem::closeDocument() {
     m_layerRev = 0;
     m_lastSubmitKey = 0;
     m_currentViewSharp.store(false);
+    m_hasAnyVisibleContent.store(false);
+    m_baseReady.store(false);
     m_pageY.clear();
     m_pageW.clear();
     m_pageH.clear();
@@ -525,7 +654,7 @@ void PdfViewItem::nextPage() { goToPage(m_currentPage + 1); }
 void PdfViewItem::prevPage() { goToPage(m_currentPage - 1); }
 
 void PdfViewItem::setZoomAt(float newZoom, double anchorX, double anchorY) {
-    newZoom = std::clamp(newZoom, 0.05f, 16.0f);
+    newZoom = std::clamp(newZoom, 0.05f, 32.0f);
     if (!m_doc || m_pageY.isEmpty()) {
         m_zoom = newZoom;
         emit zoomChanged();
@@ -544,6 +673,7 @@ void PdfViewItem::setZoomAt(float newZoom, double anchorX, double anchorY) {
     const double v = (oldDocY - m_pageY[p]) / oldZoom;
 
     m_zoom = newZoom;
+    m_pyramidLevel = choosePyramidLevel(m_zoom, m_pyramidLevel);
     rebuildLayout();
 
     const double newDocY = m_pageY[p] + v * newZoom;
@@ -608,6 +738,7 @@ void PdfViewItem::fitPage() {
 
 void PdfViewItem::rotateCW() {
     m_rotation = (m_rotation + 90) % 360;
+    ++m_layerRev;
     scheduleGpuClear();
     rebuildLayout();
     emit rotationChanged();
@@ -616,6 +747,7 @@ void PdfViewItem::rotateCW() {
 
 void PdfViewItem::rotateCCW() {
     m_rotation = (m_rotation + 270) % 360;
+    ++m_layerRev;
     scheduleGpuClear();
     rebuildLayout();
     emit rotationChanged();
@@ -642,18 +774,18 @@ void PdfViewItem::updatePerfHud() {
     fv_perf_stats ps{};
     fv_get_perf_stats(m_doc, &ps);
     const double gpuMB = m_gpuUsedBytes.load() / (1024.0 * 1024.0);
-    const double upMB = m_uploadBytesTotal.load() / (1024.0 * 1024.0);
-    m_perfText = QStringLiteral("%1 | GPU %2/%3MB (%4t) | up %5MB (%6) | od %7x | %8ms | q=%9 | RSS %10MB")
+    const double baseMB = m_baseUsedBytes.load() / (1024.0 * 1024.0);
+    m_perfText = QStringLiteral("%1 | L%2 | base %3MB | tiles %4/%5MB (%6t) | cov %7% (nat %8%) | %9ms | q=%10")
                      .arg(m_activeBackend)
+                     .arg(m_pyramidLevel)
+                     .arg(baseMB, 0, 'f', 1)
                      .arg(gpuMB, 0, 'f', 1)
                      .arg(m_gpuBudgetMB)
                      .arg(m_gpuTileCount.load())
-                     .arg(upMB, 0, 'f', 1)
-                     .arg(m_uploadCountTotal.load())
-                     .arg(m_lastOverdrawRatio.load(), 0, 'f', 2)
+                     .arg(m_lastValidCoveragePct.load(), 0, 'f', 0)
+                     .arg(m_lastSharpCoveragePct.load(), 0, 'f', 0)
                      .arg(m_lastFrameMs.load(), 0, 'f', 2)
-                     .arg(ps.queue_depth)
-                     .arg(ps.rss_bytes / (1024.0 * 1024.0), 0, 'f', 0);
+                     .arg(ps.queue_depth);
     emit perfTextChanged();
 }
 
@@ -713,8 +845,9 @@ void PdfViewItem::toggleLayer(int layerId, bool enabled) {
     if (!m_doc) return;
     uint64_t rev = 0, hash = 0;
     if (fv_layer_set_enabled(m_doc, layerId, enabled, &rev, &hash) == FV_OK) {
+        /* Content invalidation: bump m_layerRev, DO NOT blank out existing base textures
+         * until replacements for the new revision are GPU-ready! */
         m_layerRev = rev;
-        scheduleGpuClear();
         for (auto &v : m_layers) {
             auto m = v.toMap();
             if (m[QStringLiteral("id")].toInt() == layerId) {
@@ -750,7 +883,6 @@ void PdfViewItem::deleteAnnot(int annotIndex) {
     if (!m_doc) return;
     fv_annot_delete(m_doc, m_currentPage, annotIndex);
     ++m_layerRev;
-    scheduleGpuClear();
     refreshAnnots();
     update();
 }
@@ -794,9 +926,14 @@ void PdfViewItem::clearSearch() {
 }
 
 void PdfViewItem::panBy(double dx, double dy) {
+    QElapsedTimer t;
+    t.start();
+    m_velX = dx;
+    m_velY = dy;
     m_scrollX += dx;
     m_scrollY += dy;
     clampScroll();
+    m_lastCameraMs.store(t.nsecsElapsed() / 1e6);
     update();
 }
 
@@ -882,6 +1019,7 @@ void PdfViewItem::mousePressEvent(QMouseEvent *event) {
         m_panStart = event->position();
         m_panStartScrollX = m_scrollX;
         m_panStartScrollY = m_scrollY;
+        if (m_doc) fv_render_set_nav_mode(m_doc, true);
         event->accept();
     }
 }
@@ -890,8 +1028,12 @@ void PdfViewItem::mouseMoveEvent(QMouseEvent *event) {
     m_lastMouse = event->position();
     if (m_panning) {
         const QPointF delta = event->position() - m_panStart;
-        m_scrollX = m_panStartScrollX - delta.x();
-        m_scrollY = m_panStartScrollY - delta.y();
+        const double nx = m_panStartScrollX - delta.x();
+        const double ny = m_panStartScrollY - delta.y();
+        m_velX = nx - m_scrollX;
+        m_velY = ny - m_scrollY;
+        m_scrollX = nx;
+        m_scrollY = ny;
         clampScroll();
         update();
         event->accept();
@@ -900,10 +1042,13 @@ void PdfViewItem::mouseMoveEvent(QMouseEvent *event) {
 
 void PdfViewItem::mouseReleaseEvent(QMouseEvent *event) {
     m_panning = false;
+    m_velX = 0.0;
+    m_velY = 0.0;
+    if (m_doc) fv_render_set_nav_mode(m_doc, false);
     event->accept();
 }
 
-/* ── Native GPU-Accelerated Qt Quick Scene Graph Renderer ───────── */
+/* ── Seamless Image-Viewer GPU Scene Graph Renderer ─────────────── */
 QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     QElapsedTimer frameTimer;
     frameTimer.start();
@@ -911,6 +1056,25 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     auto *root = oldNode ? static_cast<SceneRoot *>(oldNode) : new SceneRoot();
     if (window()) {
         m_activeBackend = backendNameFromWindow(window());
+        if (m_gpuDevice == QStringLiteral("unknown")) {
+            if (m_activeBackend == QStringLiteral("OpenGL")) {
+                if (auto *ctx = QOpenGLContext::currentContext()) {
+                    if (auto *fn = ctx->functions()) {
+                        const auto *ren = reinterpret_cast<const char *>(fn->glGetString(GL_RENDERER));
+                        const auto *ven = reinterpret_cast<const char *>(fn->glGetString(GL_VENDOR));
+                        if (ren && *ren) {
+                            m_gpuDevice = (ven && *ven)
+                                ? QStringLiteral("%1 (%2)").arg(QString::fromUtf8(ren), QString::fromUtf8(ven))
+                                : QString::fromUtf8(ren);
+                        }
+                    }
+                }
+            } else if (m_activeBackend == QStringLiteral("Vulkan")) {
+                m_gpuDevice = QStringLiteral("Vulkan RHI (use vulkaninfo for physical device name)");
+            } else if (m_activeBackend == QStringLiteral("Software")) {
+                m_gpuDevice = QStringLiteral("Qt Quick 2D Software Renderer");
+            }
+        }
     }
 
     if (m_clearGpuPending.exchange(false)) {
@@ -922,17 +1086,19 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     const double vh = height();
     if (vw <= 1.0 || vh <= 1.0) return root;
 
-    /* Update persistent viewport background node */
     root->bg->setRect(QRectF(0, 0, vw, vh));
     root->bg->setColor(m_darkMode ? QColor(20, 23, 28) : QColor(42, 46, 54));
 
     if (!m_doc || m_pageY.isEmpty() || !window()) {
         root->clearAllPages();
         m_currentViewSharp.store(false);
+        m_hasAnyVisibleContent.store(false);
+        m_lastValidCoveragePct.store(0.0);
+        m_lastSharpCoveragePct.store(0.0);
+        m_lastFallbackCoveragePct.store(0.0);
         return root;
     }
 
-    /* Reset per-frame LRU pin markers */
     for (auto &entry : m_gpuPool) entry.usedThisFrame = false;
     const uint64_t tick = ++m_tick;
 
@@ -949,26 +1115,19 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     }
 
     const int ts = m_tileSize;
-    const int zoomQ = quantizeScale(m_zoom);
+    const int pyrLevel = choosePyramidLevel(m_zoom, m_pyramidLevel);
+    m_pyramidLevel = pyrLevel;
+    const float pyrScale = pyramidScaleForLevel(pyrLevel);
+    const int pyrScaleQ = quantizeScale(pyrScale);
+    const bool suspended = m_highResSuspended.load();
+    const bool inMotion = m_zoomSettling || m_panning;
 
-    /* Compute union tile bounds to bump active generation only when target changes */
-    int sumTx0 = 0, sumTy0 = 0, sumTx1 = 0, sumTy1 = 0;
-    for (int p = firstP; p <= lastP; ++p) {
-        const double px = pageXOrigin(p, vw);
-        const double pyDoc = m_pageY[p];
-        const double pw = m_pageW[p];
-        const double ph = m_pageH[p];
-        const int txN = std::max(1, static_cast<int>(std::ceil(pw / ts)));
-        const int tyN = std::max(1, static_cast<int>(std::ceil(ph / ts)));
-        sumTx0 += std::clamp(static_cast<int>(std::floor((0.0 - px) / ts)), 0, txN - 1);
-        sumTx1 += std::clamp(static_cast<int>(std::floor((vw - px) / ts)), 0, txN - 1);
-        sumTy0 += std::clamp(static_cast<int>(std::floor((vy0 - pyDoc) / ts)), 0, tyN - 1);
-        sumTy1 += std::clamp(static_cast<int>(std::floor((vy1 - pyDoc) / ts)), 0, tyN - 1);
-    }
-
-    if (!m_zoomSettling) {
-        const uint64_t submitKey = hashSubmitState(firstP, lastP, zoomQ, m_rotation, m_layerRev,
-                                                   sumTx0, sumTy0, sumTx1, sumTy1);
+    /* Separate content invalidation (m_layerRev) from camera generation (m_viewGen) */
+    if (!suspended) {
+        const uint64_t submitKey = hashSubmitState(firstP, lastP, pyrScaleQ, m_rotation, m_layerRev,
+                                                   static_cast<int>(m_scrollX / 128.0),
+                                                   static_cast<int>(m_scrollY / 128.0),
+                                                   inMotion ? 1 : 0, 0);
         if (submitKey != m_lastSubmitKey) {
             m_viewGen = fv_render_begin_frame(m_doc);
             m_lastSubmitKey = submitKey;
@@ -978,9 +1137,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     QVector<int> visiblePages;
     visiblePages.reserve(lastP - firstP + 1);
     bool allVisibleSharp = true;
+    bool allVisibleBaseReady = true;
     double visiblePageArea = 0.0;
+    double validCoveredArea = 0.0;
+    double nativeCoveredArea = 0.0;
     double texturedArea = 0.0;
-    double exactCoveredArea = 0.0;
 
     for (int p = firstP; p <= lastP; ++p) {
         visiblePages.push_back(p);
@@ -989,13 +1150,10 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         const double px = pageXOrigin(p, vw);
         const double pyDoc = m_pageY[p];
         const double py = pyDoc - vy0;
-        const double pw = m_pageW[p];
-        const double ph = m_pageH[p];
         const double ptW = m_pagePtW[p];
         const double ptH = m_pagePtH[p];
 
-        /* Pure GPU Scene Graph Transform: page-point space [0..ptW, 0..ptH] -> viewport pixels.
-         * Panning and zooming ONLY update this 4x4 matrix — zero texture re-uploads! */
+        /* Pure GPU Scene Graph Transform: page-point space -> viewport pixels */
         QMatrix4x4 mat;
         mat.translate(static_cast<float>(px), static_cast<float>(py), 0.0f);
         mat.scale(m_zoom, m_zoom, 1.0f);
@@ -1006,35 +1164,85 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         pn.paper->setRect(QRectF(0.0, 0.0, ptW, ptH));
         pn.paper->setColor(m_darkMode ? QColor(22, 25, 31) : QColor(255, 255, 255));
 
-        /* Track visible page area in page-point^2 for overdraw measurement */
+        /* Visible PDF page rectangle in page-point coordinates (EXCLUDES area outside page) */
         const double vx0Pt = std::max(0.0, (0.0 - px) / m_zoom);
         const double vx1Pt = std::min(ptW, (vw - px) / m_zoom);
         const double vy0Pt = std::max(0.0, (vy0 - pyDoc) / m_zoom);
         const double vy1Pt = std::min(ptH, (vy1 - pyDoc) / m_zoom);
-        if (vx1Pt > vx0Pt && vy1Pt > vy0Pt) {
-            visiblePageArea += (vx1Pt - vx0Pt) * (vy1Pt - vy0Pt);
+        const double pageVisA = (vx1Pt > vx0Pt && vy1Pt > vy0Pt) ? (vx1Pt - vx0Pt) * (vy1Pt - vy0Pt) : 0.0;
+        visiblePageArea += pageVisA;
+
+        /* ── PHASE 1: Permanent GPU-resident base representation ─────────────
+         * Always present underneath higher-resolution pyramid layers.
+         * Progressive upgrade: fast 512px -> sharp 1280px.
+         * Never deleted before replacement for new m_layerRev is GPU-ready! */
+        BaseKey bkey{p, m_rotation, m_darkMode};
+        auto bit = m_basePool.find(bkey);
+        const bool needFast = (bit == m_basePool.end() || !bit.value().texture || bit.value().contentRev != m_layerRev);
+        const bool needHi = (bit != m_basePool.end() && bit.value().texture &&
+                             (bit.value().contentRev != m_layerRev || bit.value().targetW < kHiBaseWidth));
+
+        if (needFast) {
+            fv_tile_buf *prev = fv_preview_get_or_queue(m_doc, p, kFastBaseWidth, m_rotation, m_viewGen);
+            if (prev) {
+                size_t bytes = 0;
+                int w = 0, h = 0;
+                QSGTexture *tex = uploadTileToGpu(prev, m_darkMode, &bytes, &w, &h);
+                fv_tile_unref(prev);
+                if (tex) {
+                    uint64_t bUsed = m_baseUsedBytes.load();
+                    if (bit != m_basePool.end() && bit.value().texture) {
+                        bUsed -= std::min<uint64_t>(bUsed, bit.value().gpuBytes);
+                        delete bit.value().texture;
+                    }
+                    BaseEntry be{tex, bytes, kFastBaseWidth, w, h, m_layerRev, m_darkMode};
+                    bit = m_basePool.insert(bkey, be);
+                    m_baseUsedBytes.store(bUsed + bytes);
+                }
+            }
+        }
+        if (!suspended && needHi && bit != m_basePool.end() && bit.value().texture) {
+            fv_tile_buf *prevHi = fv_preview_get_or_queue(m_doc, p, kHiBaseWidth, m_rotation, m_viewGen);
+            if (prevHi) {
+                size_t bytes = 0;
+                int w = 0, h = 0;
+                QSGTexture *tex = uploadTileToGpu(prevHi, m_darkMode, &bytes, &w, &h);
+                fv_tile_unref(prevHi);
+                if (tex) {
+                    uint64_t bUsed = m_baseUsedBytes.load();
+                    if (bit.value().texture) {
+                        bUsed -= std::min<uint64_t>(bUsed, bit.value().gpuBytes);
+                        delete bit.value().texture;
+                    }
+                    bit.value() = BaseEntry{tex, bytes, kHiBaseWidth, w, h, m_layerRev, m_darkMode};
+                    m_baseUsedBytes.store(bUsed + bytes);
+                }
+            }
         }
 
-        const int txN = std::max(1, static_cast<int>(std::ceil(pw / ts)));
-        const int tyN = std::max(1, static_cast<int>(std::ceil(ph / ts)));
-        const int vtx0 = std::clamp(static_cast<int>(std::floor((0.0 - px) / ts)), 0, txN - 1);
-        const int vtx1 = std::clamp(static_cast<int>(std::floor((vw - px) / ts)), 0, txN - 1);
-        const int vty0 = std::clamp(static_cast<int>(std::floor((vy0 - pyDoc) / ts)), 0, tyN - 1);
-        const int vty1 = std::clamp(static_cast<int>(std::floor((vy1 - pyDoc) / ts)), 0, tyN - 1);
-        const int cols = vtx1 - vtx0 + 1;
-        const int rows = vty1 - vty0 + 1;
-        const int centerTx = (vtx0 + vtx1) / 2;
-        const int centerTy = (vty0 + vty1) / 2;
+        const bool hasBase = (bit != m_basePool.end() && bit.value().texture != nullptr);
+        root->setBaseTexture(pn, hasBase ? bit.value().texture : nullptr, ptW, ptH);
+        if (!hasBase) allVisibleBaseReady = false;
+        if (hasBase) texturedArea += pageVisA;
 
-        /* Fast path for 180Hz-240Hz pan/zoom: if the exact visible tile keys are unchanged
-         * and all required nodes are already built, ONLY the QSGTransformNode matrix above
-         * was updated — zero node delete/new, zero hash-crop work, zero GPU uploads! */
+        /* Tile bounds at the active sqrt(2) pyramid level */
+        const double pyrPw = ptW * pyrScale;
+        const double pyrPh = ptH * pyrScale;
+        const int txN = std::max(1, static_cast<int>(std::ceil(pyrPw / ts)));
+        const int tyN = std::max(1, static_cast<int>(std::ceil(pyrPh / ts)));
+        const int vtx0 = std::clamp(static_cast<int>(std::floor(vx0Pt * pyrScale / ts)), 0, txN - 1);
+        const int vtx1 = std::clamp(static_cast<int>(std::floor((vx1Pt - 0.001) * pyrScale / ts)), 0, txN - 1);
+        const int vty0 = std::clamp(static_cast<int>(std::floor(vy0Pt * pyrScale / ts)), 0, tyN - 1);
+        const int vty1 = std::clamp(static_cast<int>(std::floor((vy1Pt - 0.001) * pyrScale / ts)), 0, tyN - 1);
+
+        /* Zero-churn transform fast path for 180Hz+ pan/zoom */
         const uint64_t nodeKey = hashSubmitState(
-            p, m_searchIdx, m_zoomSettling ? 0 : zoomQ, m_rotation,
-            m_layerRev ^ (m_darkMode ? 0x9e3779b9ULL : 0ULL) ^ static_cast<uint64_t>(m_searchHits.size()),
+            p, m_searchIdx, pyrScaleQ, m_rotation,
+            m_layerRev ^ (m_darkMode ? 0x9e3779b9ULL : 0ULL) ^
+                static_cast<uint64_t>(m_searchHits.size()) ^ (suspended ? 0x55aaULL : 0ULL),
             vtx0, vty0, vtx1, vty1);
-        if (pn.nodesValid && pn.lastNodeKey == nodeKey &&
-            (pn.lastAllExact || (m_zoomSettling && pn.lastZoomSettling))) {
+        if (pn.nodesValid && pn.lastNodeKey == nodeKey && pn.lastHasBase == hasBase &&
+            (pn.lastAllExact || suspended)) {
             bool allStillResident = true;
             for (const auto &pk : pn.pinnedKeys) {
                 auto pit = m_gpuPool.find(pk);
@@ -1048,64 +1256,130 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                 }
             }
             if (allStillResident) {
-                if (!pn.lastSharp) allVisibleSharp = false;
-                texturedArea += (vx1Pt > vx0Pt && vy1Pt > vy0Pt) ? (vx1Pt - vx0Pt) * (vy1Pt - vy0Pt) : 0.0;
+                if (hasBase) validCoveredArea += pageVisA;
+                if (pn.lastSharp) nativeCoveredArea += pageVisA;
+                else allVisibleSharp = false;
                 continue;
             }
         }
-
-        QVector<bool> covered(cols * rows, false);
 
         SceneRoot::clearChildren(pn.exactLayer);
         SceneRoot::clearChildren(pn.fallbackLayer);
         pn.pinnedKeys.clear();
 
-        bool anyMissing = false;
+        /* ── PHASE 2: Sparse sqrt(2) pyramid fallback layering (coarsest -> finest) ──
+         * Strict zero-overdraw clipping is intentionally disabled so NO hole can hide. */
+        QVector<int> fallbackLevels;
+        for (auto it = m_gpuPool.constBegin(); it != m_gpuPool.constEnd(); ++it) {
+            const auto &e = it.value();
+            if (e.page != p || e.rotation != m_rotation || e.contentRev != m_layerRev ||
+                e.dark != m_darkMode || !e.texture || e.level >= pyrLevel) continue;
+            if (!fallbackLevels.contains(e.level)) fallbackLevels.push_back(e.level);
+        }
+        std::sort(fallbackLevels.begin(), fallbackLevels.end());
+        if (fallbackLevels.size() > 1) {
+            fallbackLevels = fallbackLevels.mid(fallbackLevels.size() - 1);
+        }
+        for (int fl : fallbackLevels) {
+            const float fScale = pyramidScaleForLevel(fl);
+            const int fScaleQ = quantizeScale(fScale);
+            const int ftxN = std::max(1, static_cast<int>(std::ceil(ptW * fScale / ts)));
+            const int ftyN = std::max(1, static_cast<int>(std::ceil(ptH * fScale / ts)));
+            const int fx0 = std::clamp(static_cast<int>(std::floor(vx0Pt * fScale / ts)), 0, ftxN - 1);
+            const int fx1 = std::clamp(static_cast<int>(std::floor((vx1Pt - 0.001) * fScale / ts)), 0, ftxN - 1);
+            const int fy0 = std::clamp(static_cast<int>(std::floor(vy0Pt * fScale / ts)), 0, ftyN - 1);
+            const int fy1 = std::clamp(static_cast<int>(std::floor((vy1Pt - 0.001) * fScale / ts)), 0, ftyN - 1);
+            for (int fty = fy0; fty <= fy1; ++fty) {
+                for (int ftx = fx0; ftx <= fx1; ++ftx) {
+                    TileKey fkey{p, m_rotation, fScaleQ, ftx, fty, m_layerRev, m_darkMode};
+                    auto fit = m_gpuPool.find(fkey);
+                    if (fit == m_gpuPool.end() || !fit.value().texture) continue;
+                    auto &fe = fit.value();
+                    fe.usedThisFrame = true;
+                    fe.lastUsedTick = tick;
+                    const double dxPt = (ftx * ts) / static_cast<double>(fe.scale);
+                    const double dyPt = (fty * ts) / static_cast<double>(fe.scale);
+                    const double dwPt = fe.width / static_cast<double>(fe.scale);
+                    const double dhPt = fe.height / static_cast<double>(fe.scale);
 
-        /* Pass 1: Exact-resolution GPU-resident tiles (hit = 0 bytes uploaded!) */
+                    auto *node = new QSGSimpleTextureNode();
+                    node->setTexture(fe.texture);
+                    node->setOwnsTexture(false);
+                    node->setFiltering(QSGTexture::Linear);
+                    node->setRect(QRectF(dxPt, dyPt, dwPt, dhPt));
+                    pn.fallbackLayer->appendChildNode(node);
+                    pn.pinnedKeys.push_back(fkey);
+                    const double ix0 = std::max(vx0Pt, dxPt);
+                    const double ix1 = std::min(vx1Pt, dxPt + dwPt);
+                    const double iy0 = std::max(vy0Pt, dyPt);
+                    const double iy1 = std::min(vy1Pt, dyPt + dhPt);
+                    if (ix1 > ix0 && iy1 > iy0) texturedArea += (ix1 - ix0) * (iy1 - iy0);
+                }
+            }
+        }
+
+        /* ── PHASE 3: Target pyramid level tiles + continuous refinement in motion ── */
+        const double focusXPt = (m_lastMouse.x() > 1.0 && m_lastMouse.x() < vw)
+                                    ? ((m_lastMouse.x() - px) / m_zoom)
+                                    : ((vx0Pt + vx1Pt) * 0.5);
+        const double focusYPt = (m_lastMouse.y() > 1.0 && m_lastMouse.y() < vh)
+                                    ? ((m_lastMouse.y() - py) / m_zoom)
+                                    : ((vy0Pt + vy1Pt) * 0.5);
+        const double predXPt = focusXPt + (m_velX / std::max(0.05f, m_zoom)) * 0.5;
+        const double predYPt = focusYPt + (m_velY / std::max(0.05f, m_zoom)) * 0.5;
+        const int focusTx = static_cast<int>(std::floor(predXPt * pyrScale / ts));
+        const int focusTy = static_cast<int>(std::floor(predYPt * pyrScale / ts));
+
+        const bool useExactFilter = (!inMotion && std::fabs(pyrScale - m_zoom) / std::max(0.01f, m_zoom) < 0.02f);
+        int submittedThisFrame = 0;
+        bool anyMissing = false;
+        double pageNativeA = 0.0;
+
         for (int ty = vty0; ty <= vty1; ++ty) {
             for (int tx = vtx0; tx <= vtx1; ++tx) {
-                const int cellIdx = (ty - vty0) * cols + (tx - vtx0);
-                TileKey key{p, m_rotation, zoomQ, tx, ty, m_layerRev, m_darkMode, false};
+                TileKey key{p, m_rotation, pyrScaleQ, tx, ty, m_layerRev, m_darkMode};
                 auto it = m_gpuPool.find(key);
                 if (it != m_gpuPool.end()) {
                     it.value().usedThisFrame = true;
                     it.value().lastUsedTick = tick;
                     m_gpuHitsTotal.fetch_add(1);
-                } else if (!m_zoomSettling) {
-                    const int prio = 2 + std::abs(tx - centerTx) + std::abs(ty - centerTy);
-                    fv_tile_buf *buf = fv_tile_get_or_queue(m_doc, p, m_zoom, m_rotation, tx, ty, prio, m_viewGen);
-                    if (buf) {
-                        size_t bytes = 0;
-                        int w = 0, h = 0;
-                        QSGTexture *tex = uploadTileToGpu(buf, m_darkMode, &bytes, &w, &h);
-                        fv_tile_unref(buf);
-                        if (tex) {
-                            GpuTileEntry e;
-                            e.texture = tex;
-                            e.gpuBytes = bytes;
-                            e.width = w;
-                            e.height = h;
-                            e.scale = m_zoom;
-                            e.page = p;
-                            e.rotation = m_rotation;
-                            e.tx = tx;
-                            e.ty = ty;
-                            e.layerRev = m_layerRev;
-                            e.dark = m_darkMode;
-                            e.isPreview = false;
-                            e.lastUsedTick = tick;
-                            e.usedThisFrame = true;
-                            it = m_gpuPool.insert(key, e);
-                            m_gpuUsedBytes.fetch_add(bytes);
-                            m_gpuTileCount.store(static_cast<uint64_t>(m_gpuPool.size()));
+                } else if (!suspended) {
+                    const bool canQueue = !inMotion || (submittedThisFrame < kMaxRefinementPerMotionFrame);
+                    if (canQueue) {
+                        const int prio = 2 + std::abs(tx - focusTx) + std::abs(ty - focusTy);
+                        fv_tile_buf *buf = fv_tile_get_or_queue(m_doc, p, pyrScale, m_rotation, tx, ty, prio, m_viewGen);
+                        submittedThisFrame++;
+                        if (buf) {
+                            size_t bytes = 0;
+                            int w = 0, h = 0;
+                            QSGTexture *tex = uploadTileToGpu(buf, m_darkMode, &bytes, &w, &h);
+                            fv_tile_unref(buf);
+                            if (tex) {
+                                GpuTileEntry e;
+                                e.texture = tex;
+                                e.gpuBytes = bytes;
+                                e.width = w;
+                                e.height = h;
+                                e.scale = pyrScale;
+                                e.level = pyrLevel;
+                                e.page = p;
+                                e.rotation = m_rotation;
+                                e.tx = tx;
+                                e.ty = ty;
+                                e.contentRev = m_layerRev;
+                                e.dark = m_darkMode;
+                                e.lastUsedTick = tick;
+                                e.usedThisFrame = true;
+                                it = m_gpuPool.insert(key, e);
+                                m_gpuUsedBytes.fetch_add(bytes);
+                                m_gpuTileCount.store(static_cast<uint64_t>(m_gpuPool.size()));
+                            }
                         }
                     }
                 }
 
                 if (it != m_gpuPool.end() && it.value().texture) {
                     const GpuTileEntry &e = it.value();
-                    covered[cellIdx] = true;
                     const double dxPt = (tx * ts) / static_cast<double>(e.scale);
                     const double dyPt = (ty * ts) / static_cast<double>(e.scale);
                     const double dwPt = e.width / static_cast<double>(e.scale);
@@ -1113,8 +1387,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
 
                     auto *node = new QSGSimpleTextureNode();
                     node->setTexture(e.texture);
-                    node->setOwnsTexture(false); /* Owned by GPU residency pool */
-                    node->setFiltering(QSGTexture::Nearest);
+                    node->setOwnsTexture(false);
+                    node->setFiltering(useExactFilter ? QSGTexture::Nearest : QSGTexture::Linear);
                     node->setRect(QRectF(dxPt, dyPt, dwPt, dhPt));
                     pn.exactLayer->appendChildNode(node);
                     pn.pinnedKeys.push_back(key);
@@ -1126,7 +1400,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     if (ix1 > ix0 && iy1 > iy0) {
                         const double a = (ix1 - ix0) * (iy1 - iy0);
                         texturedArea += a;
-                        exactCoveredArea += a;
+                        pageNativeA += a;
                     }
                 } else {
                     anyMissing = true;
@@ -1135,150 +1409,14 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             }
         }
 
-        /* Pass 2: Strictly non-overlapping fallback ONLY for uncovered cells! */
-        if (anyMissing) {
-            /* Pick the single best GPU-resident fallback scale for this page */
-            int bestScaleQ = -1;
-            float bestScale = -1.0f;
-            float bestDist = 1e9f;
-            for (auto it = m_gpuPool.constBegin(); it != m_gpuPool.constEnd(); ++it) {
-                const auto &e = it.value();
-                if (e.page != p || e.rotation != m_rotation || e.layerRev != m_layerRev ||
-                    e.dark != m_darkMode || e.isPreview || !e.texture) continue;
-                if (it.key().scaleQ == zoomQ) continue;
-                float d = std::fabs(std::log(e.scale / m_zoom));
-                if (e.scale > m_zoom) d *= 0.85f; /* Prefer slightly sharper source */
-                if (d < bestDist) {
-                    bestDist = d;
-                    bestScale = e.scale;
-                    bestScaleQ = it.key().scaleQ;
-                }
-            }
-
-            /* Optional preview texture (used ONLY if no tiled fallback exists) */
-            GpuTileEntry *previewEntry = nullptr;
-            if (bestScaleQ < 0) {
-                TileKey pkey{p, m_rotation, 0, 0, 0, m_layerRev, m_darkMode, true};
-                auto pit = m_gpuPool.find(pkey);
-                if (pit != m_gpuPool.end()) {
-                    pit.value().usedThisFrame = true;
-                    pit.value().lastUsedTick = tick;
-                    previewEntry = &pit.value();
-                } else {
-                    const int prevW = pw > 520.0 ? 1024 : 512;
-                    fv_tile_buf *prev = fv_preview_get_or_queue(m_doc, p, prevW, m_rotation, m_viewGen);
-                    if (prev) {
-                        size_t bytes = 0;
-                        int w = 0, h = 0;
-                        QSGTexture *tex = uploadTileToGpu(prev, m_darkMode, &bytes, &w, &h);
-                        fv_tile_unref(prev);
-                        if (tex) {
-                            GpuTileEntry e;
-                            e.texture = tex;
-                            e.gpuBytes = bytes;
-                            e.width = w;
-                            e.height = h;
-                            e.scale = static_cast<float>(w / std::max(1.0, ptW));
-                            e.page = p;
-                            e.rotation = m_rotation;
-                            e.layerRev = m_layerRev;
-                            e.dark = m_darkMode;
-                            e.isPreview = true;
-                            e.lastUsedTick = tick;
-                            e.usedThisFrame = true;
-                            pit = m_gpuPool.insert(pkey, e);
-                            m_gpuUsedBytes.fetch_add(bytes);
-                            m_gpuTileCount.store(static_cast<uint64_t>(m_gpuPool.size()));
-                            previewEntry = &pit.value();
-                        }
-                    }
-                }
-            }
-
-            /* Emit cropped non-overlapping fallback quads strictly inside uncovered cells */
-            for (int ty = vty0; ty <= vty1; ++ty) {
-                for (int tx = vtx0; tx <= vtx1; ++tx) {
-                    const int cellIdx = (ty - vty0) * cols + (tx - vtx0);
-                    if (covered[cellIdx]) continue;
-
-                    const double cx0Pt = (tx * ts) / static_cast<double>(m_zoom);
-                    const double cy0Pt = (ty * ts) / static_cast<double>(m_zoom);
-                    const double cx1Pt = std::min(ptW, ((tx + 1) * ts) / static_cast<double>(m_zoom));
-                    const double cy1Pt = std::min(ptH, ((ty + 1) * ts) / static_cast<double>(m_zoom));
-                    if (cx1Pt <= cx0Pt || cy1Pt <= cy0Pt) continue;
-
-                    if (bestScaleQ > 0) {
-                        const double ftx0 = std::floor(cx0Pt * bestScale / ts);
-                        const double ftx1 = std::floor((cx1Pt - 0.001) * bestScale / ts);
-                        const double fty0 = std::floor(cy0Pt * bestScale / ts);
-                        const double fty1 = std::floor((cy1Pt - 0.001) * bestScale / ts);
-                        for (int fty = static_cast<int>(fty0); fty <= static_cast<int>(fty1); ++fty) {
-                            for (int ftx = static_cast<int>(ftx0); ftx <= static_cast<int>(ftx1); ++ftx) {
-                                TileKey fkey{p, m_rotation, bestScaleQ, ftx, fty, m_layerRev, m_darkMode, false};
-                                auto fit = m_gpuPool.find(fkey);
-                                if (fit == m_gpuPool.end() || !fit.value().texture) continue;
-                                auto &fe = fit.value();
-                                fe.usedThisFrame = true;
-                                fe.lastUsedTick = tick;
-
-                                const double fx0Pt = (ftx * ts) / static_cast<double>(fe.scale);
-                                const double fy0Pt = (fty * ts) / static_cast<double>(fe.scale);
-                                const double fx1Pt = fx0Pt + fe.width / static_cast<double>(fe.scale);
-                                const double fy1Pt = fy0Pt + fe.height / static_cast<double>(fe.scale);
-
-                                const double ix0 = std::max(cx0Pt, fx0Pt);
-                                const double iy0 = std::max(cy0Pt, fy0Pt);
-                                const double ix1 = std::min(cx1Pt, fx1Pt);
-                                const double iy1 = std::min(cy1Pt, fy1Pt);
-                                if (ix1 <= ix0 || iy1 <= iy0) continue;
-
-                                const double sx0 = (ix0 - fx0Pt) * fe.scale;
-                                const double sy0 = (iy0 - fy0Pt) * fe.scale;
-                                const double sw = (ix1 - ix0) * fe.scale;
-                                const double sh = (iy1 - iy0) * fe.scale;
-
-                                auto *node = new QSGSimpleTextureNode();
-                                node->setTexture(fe.texture);
-                                node->setOwnsTexture(false);
-                                node->setFiltering(QSGTexture::Linear);
-                                node->setSourceRect(QRectF(sx0, sy0, sw, sh));
-                                node->setRect(QRectF(ix0, iy0, ix1 - ix0, iy1 - iy0));
-                                pn.fallbackLayer->appendChildNode(node);
-                                pn.pinnedKeys.push_back(fkey);
-
-                                const double vx0 = std::max(vx0Pt, ix0);
-                                const double vx1 = std::min(vx1Pt, ix1);
-                                const double vy0i = std::max(vy0Pt, iy0);
-                                const double vy1i = std::min(vy1Pt, iy1);
-                                if (vx1 > vx0 && vy1i > vy0i) texturedArea += (vx1 - vx0) * (vy1i - vy0i);
-                            }
-                        }
-                    } else if (previewEntry && previewEntry->texture) {
-                        const double sx0 = (cx0Pt / std::max(1.0, ptW)) * previewEntry->width;
-                        const double sy0 = (cy0Pt / std::max(1.0, ptH)) * previewEntry->height;
-                        const double sw = ((cx1Pt - cx0Pt) / std::max(1.0, ptW)) * previewEntry->width;
-                        const double sh = ((cy1Pt - cy0Pt) / std::max(1.0, ptH)) * previewEntry->height;
-
-                        auto *node = new QSGSimpleTextureNode();
-                        node->setTexture(previewEntry->texture);
-                        node->setOwnsTexture(false);
-                        node->setFiltering(QSGTexture::Linear);
-                        node->setSourceRect(QRectF(sx0, sy0, sw, sh));
-                        node->setRect(QRectF(cx0Pt, cy0Pt, cx1Pt - cx0Pt, cy1Pt - cy0Pt));
-                        pn.fallbackLayer->appendChildNode(node);
-                        pn.pinnedKeys.push_back(TileKey{p, m_rotation, 0, 0, 0, m_layerRev, m_darkMode, true});
-
-                        const double vx0 = std::max(vx0Pt, cx0Pt);
-                        const double vx1 = std::min(vx1Pt, cx1Pt);
-                        const double vy0i = std::max(vy0Pt, cy0Pt);
-                        const double vy1i = std::min(vy1Pt, cy1Pt);
-                        if (vx1 > vx0 && vy1i > vy0i) texturedArea += (vx1 - vx0) * (vy1i - vy0i);
-                    }
-                }
-            }
+        nativeCoveredArea += std::min(pageVisA, pageNativeA);
+        if (hasBase) {
+            validCoveredArea += pageVisA;
+        } else {
+            validCoveredArea += std::min(pageVisA, pageNativeA);
         }
 
-        /* Search highlight overlays (in page-point space, transformed by GPU matrix) */
+        /* Search highlight overlays */
         SceneRoot::clearChildren(pn.searchLayer);
         for (int i = 0; i < m_searchHits.size(); ++i) {
             if (m_searchHits[i].page != p) continue;
@@ -1290,23 +1428,29 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
 
         pn.lastNodeKey = nodeKey;
         pn.lastAllExact = !anyMissing;
-        pn.lastZoomSettling = m_zoomSettling;
+        pn.lastMotion = inMotion;
         pn.lastSharp = !anyMissing;
+        pn.lastHasBase = hasBase;
         pn.nodesValid = true;
     }
 
     root->removePagesNotIn(visiblePages);
 
-    /* Enforce configurable GPU texture memory budget (LRU eviction of non-visible tiles) */
+    /* LRU-evict ONLY high-res pyramid tiles; m_basePool is ALWAYS protected! */
     const size_t budgetBytes = static_cast<size_t>(m_gpuBudgetMB) * 1024u * 1024u;
     evictGpuPoolIfNeeded(budgetBytes);
 
+    const double validPct = visiblePageArea > 1.0 ? std::min(100.0, 100.0 * validCoveredArea / visiblePageArea) : 0.0;
+    const double nativePct = visiblePageArea > 1.0 ? std::min(100.0, 100.0 * nativeCoveredArea / visiblePageArea) : 0.0;
+    const double fallbackPct = std::max(0.0, validPct - nativePct);
+
+    m_baseReady.store(allVisibleBaseReady && visiblePageArea > 1.0);
     m_currentViewSharp.store(allVisibleSharp);
-    m_hasAnyVisibleContent.store(texturedArea > 1.0);
+    m_hasAnyVisibleContent.store(validCoveredArea > 1.0);
+    m_lastValidCoveragePct.store(validPct);
+    m_lastSharpCoveragePct.store(nativePct);
+    m_lastFallbackCoveragePct.store(fallbackPct);
     m_lastOverdrawRatio.store(visiblePageArea > 1.0 ? (texturedArea / visiblePageArea) : 0.0);
-    m_lastSharpCoveragePct.store(visiblePageArea > 1.0
-                                     ? std::min(100.0, 100.0 * exactCoveredArea / visiblePageArea)
-                                     : 0.0);
     m_frameCount.fetch_add(1);
     m_lastFrameMs.store(frameTimer.nsecsElapsed() / 1e6);
 

@@ -195,16 +195,22 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
     if (!tile) return;
 
     /* Discard if page or layer config changed mid-render */
+    uint64_t elapsed_us = (uint64_t)((fv_now_ms() - t0) * 1000.0);
     if (atomic_load(&doc->page_revs[job->key.page]) != job->key.page_rev ||
         atomic_load(&doc->layer_cfg_hash) != job->key.layer_cfg_hash) {
+        atomic_fetch_add(&doc->wasted_render_us, elapsed_us);
         fv_tile_unref(tile);
         return;
     }
 
-    uint64_t elapsed_us = (uint64_t)((fv_now_ms() - t0) * 1000.0);
     atomic_store(&doc->last_tile_us, elapsed_us);
     atomic_fetch_add(&doc->total_tile_us, elapsed_us);
     atomic_fetch_add(&doc->total_tiles_rendered, 1);
+    if (job->is_preview || job->priority == 0 || job->view_gen + 2 >= atomic_load(&doc->active_gen)) {
+        atomic_fetch_add(&doc->useful_render_us, elapsed_us);
+    } else {
+        atomic_fetch_add(&doc->wasted_render_us, elapsed_us);
+    }
 
     fv_tile_cache_put(&doc->tiles, &job->key, tile);
     fv_tile_unref(tile);
@@ -303,11 +309,13 @@ static void *render_worker_main(void *arg) {
         doc->rq.active_workers++;
         pthread_mutex_unlock(&doc->rq.mu);
 
-        /* Skip obsolete non-prefetch jobs from old zoom/scroll frames */
+        /* Never skip permanent base previews (priority == 0 / is_preview) as stale. */
         uint64_t cur_gen = atomic_load(&doc->active_gen);
-        bool stale = (job.priority < 20 && job.view_gen + 1 < cur_gen);
+        bool stale = (!job.is_preview && job.priority > 0 && job.priority < 20 && job.view_gen + 1 < cur_gen);
         if (!stale) {
             execute_render_job(doc, tctx, &job);
+        } else {
+            atomic_fetch_add(&doc->skipped_stale_jobs, 1);
         }
 
         pthread_mutex_lock(&doc->rq.mu);
@@ -374,6 +382,19 @@ void fv_render_get_worker_caps(const fv_doc *doc, int *out_max, int *out_nav, in
     if (out_cur) *out_cur = doc->rq.worker_cap;
 }
 
+void fv_render_get_efficiency_stats(const fv_doc *doc, uint64_t *out_useful_us,
+                                    uint64_t *out_wasted_us, uint64_t *out_skipped_stale) {
+    if (!doc) {
+        if (out_useful_us) *out_useful_us = 0;
+        if (out_wasted_us) *out_wasted_us = 0;
+        if (out_skipped_stale) *out_skipped_stale = 0;
+        return;
+    }
+    if (out_useful_us) *out_useful_us = atomic_load(&doc->useful_render_us);
+    if (out_wasted_us) *out_wasted_us = atomic_load(&doc->wasted_render_us);
+    if (out_skipped_stale) *out_skipped_stale = atomic_load(&doc->skipped_stale_jobs);
+}
+
 void fv_render_pool_stop(fv_doc *doc) {
     if (!doc->workers) return;
     pthread_mutex_lock(&doc->rq.mu);
@@ -435,7 +456,7 @@ fv_tile_buf *fv_preview_get_or_queue(fv_doc *doc, int page, int target_width, in
                                      uint64_t view_gen) {
     if (!doc || page < 0 || page >= fv_page_count(doc)) return NULL;
     if (target_width < 64) target_width = 64;
-    if (target_width > 1280) target_width = 1280;
+    if (target_width > 1536) target_width = 1536;
 
     fv_tile_key key;
     key.page = page;
@@ -454,7 +475,7 @@ fv_tile_buf *fv_preview_get_or_queue(fv_doc *doc, int page, int target_width, in
     job.key = key;
     job.is_preview = 1;
     job.preview_target_w = target_width;
-    job.priority = 1; /* Previews render slightly before non-center tiles */
+    job.priority = 0; /* Permanent base preview always renders first */
     job.view_gen = view_gen;
     rq_push(doc, &job);
     return NULL;

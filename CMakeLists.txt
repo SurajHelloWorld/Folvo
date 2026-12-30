@@ -122,7 +122,7 @@ if(FOLVO_BUILD_QT)
         if(NOT FOLVO_GIT_COMMIT)
             set(FOLVO_GIT_COMMIT "unknown")
         endif()
-        set(FOLVO_RPM_RELEASE "2")
+        set(FOLVO_RPM_RELEASE "3")
         string(TIMESTAMP FOLVO_BUILD_TIME "%Y%m%d%H%M%S" UTC)
         set(FOLVO_BUILD_ID "folvo-0.1.0-${FOLVO_RPM_RELEASE}-${FOLVO_GIT_COMMIT}-${FOLVO_BUILD_TIME}")
         target_compile_definitions(folvo-qt PRIVATE

@@ -1,7 +1,9 @@
 #include "PdfViewItem.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QGuiApplication>
+#include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
@@ -50,79 +52,13 @@ static double percentile(std::vector<double> v, double p) {
     return v[idx];
 }
 
-struct PhaseMetrics {
-    explicit PhaseMetrics(const char *n) : name(n) {}
-    const char *name = "";
-    double wallMs = 0.0;
-    double userMs = 0.0;
-    double sysMs = 0.0;
-    qint64 uploadBytes = 0;
-    qint64 uploadCount = 0;
-    double sharpCovSum = 0.0;
-    double sharpCovMin = 100.0;
-    int sharpCovSamples = 0;
-    double overdrawMax = 0.0;
-    std::vector<double> frameMs;
-    std::vector<double> cameraMs;
-    std::vector<double> syncSubmitMs;
-
-    void recordFrame(double dtMs, double camMs, double syncMs, double sharpCov, double od) {
-        frameMs.push_back(dtMs);
-        cameraMs.push_back(camMs);
-        syncSubmitMs.push_back(syncMs);
-        sharpCovSum += sharpCov;
-        if (sharpCov < sharpCovMin) sharpCovMin = sharpCov;
-        sharpCovSamples++;
-        if (od > overdrawMax) overdrawMax = od;
-    }
-
-    void printJson(bool trailingComma) const {
-        const double totalCpuMs = userMs + sysMs;
-        const double cpuPct = wallMs > 0.0 ? (100.0 * totalCpuMs / wallMs) : 0.0;
-        const double p50 = percentile(frameMs, 0.50);
-        const double p95 = percentile(frameMs, 0.95);
-        const double p99 = percentile(frameMs, 0.99);
-        const double mx  = percentile(frameMs, 1.00);
-        const double hz  = p50 > 0.0 ? (1000.0 / p50) : 0.0;
-        const double covAvg = sharpCovSamples > 0 ? (sharpCovSum / sharpCovSamples) : 0.0;
-        const double covMin = sharpCovSamples > 0 ? sharpCovMin : 0.0;
-        std::printf(
-            "    \"%s\": {\n"
-            "      \"wall_ms\": %.1f,\n"
-            "      \"frames\": %zu,\n"
-            "      \"achieved_hz\": %.1f,\n"
-            "      \"frame_ms_p50\": %.2f,\n"
-            "      \"frame_ms_p95\": %.2f,\n"
-            "      \"frame_ms_p99\": %.2f,\n"
-            "      \"frame_ms_max\": %.2f,\n"
-            "      \"camera_ms_p50\": %.3f,\n"
-            "      \"sync_submit_ms_p50\": %.3f,\n"
-            "      \"upload_mb\": %.2f,\n"
-            "      \"upload_count\": %lld,\n"
-            "      \"sharp_coverage_avg_pct\": %.1f,\n"
-            "      \"sharp_coverage_min_pct\": %.1f,\n"
-            "      \"overdraw_max\": %.3f,\n"
-            "      \"cpu_user_ms\": %.1f,\n"
-            "      \"cpu_sys_ms\": %.1f,\n"
-            "      \"cpu_total_ms\": %.1f,\n"
-            "      \"cpu_util_pct_1core\": %.1f\n"
-            "    }%s\n",
-            name, wallMs, frameMs.size(), hz, p50, p95, p99, mx,
-            percentile(cameraMs, 0.50), percentile(syncSubmitMs, 0.50),
-            uploadBytes / (1024.0 * 1024.0),
-            static_cast<long long>(uploadCount),
-            covAvg, covMin, overdrawMax,
-            userMs, sysMs, totalCpuMs, cpuPct,
-            trailingComma ? "," : "");
-    }
-};
-
 int main(int argc, char *argv[]) {
-    /* Parse RHI backend before QGuiApplication initializes the scene graph */
     QString rhiArg = qEnvironmentVariable("FOLVO_RHI_BACKEND", "auto").toLower();
     QString startupFile;
+    QString screenshotDir;
     bool startupPerf = false;
     bool benchMode = false;
+    bool suspendTestMode = false;
     int gpuBudgetMB = -1;
 
     for (int i = 1; i < argc; ++i) {
@@ -132,10 +68,15 @@ int main(int argc, char *argv[]) {
         } else if (a == QStringLiteral("--bench")) {
             benchMode = true;
             startupPerf = true;
+        } else if (a == QStringLiteral("--suspend-render-test")) {
+            suspendTestMode = true;
+            startupPerf = true;
         } else if (a == QStringLiteral("--rhi") && i + 1 < argc) {
             rhiArg = QString::fromLocal8Bit(argv[++i]).toLower();
         } else if (a == QStringLiteral("--gpu-budget-mb") && i + 1 < argc) {
             gpuBudgetMB = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (a == QStringLiteral("--screenshot-dir") && i + 1 < argc) {
+            screenshotDir = QString::fromLocal8Bit(argv[++i]);
         } else if (!a.startsWith('-') && startupFile.isEmpty()) {
             startupFile = a;
         }
@@ -167,7 +108,7 @@ int main(int argc, char *argv[]) {
                 QCoreApplication::exit(-1);
                 return;
             }
-            if (!benchMode || !obj) return;
+            if ((!benchMode && !suspendTestMode) || !obj) return;
 
             auto *win = qobject_cast<QQuickWindow *>(obj);
             auto *pdf = obj->findChild<PdfViewItem *>();
@@ -177,91 +118,46 @@ int main(int argc, char *argv[]) {
                 return;
             }
             if (gpuBudgetMB > 0) pdf->setGpuBudgetMB(gpuBudgetMB);
+            if (!screenshotDir.isEmpty()) QDir().mkpath(screenshotDir);
 
-            /* Benchmark v2.0: >= 10 seconds continuous VSync-paced navigation */
             struct BenchState {
-                enum Phase {
-                    WaitInit,
-                    Zoom100To800,
-                    Zoom800To100,
-                    RapidDirChanges,
-                    PanUncachedSetup,
-                    PanUncached,
-                    CombinedZoomPan,
-                    RandomNav,
-                    FinalSettle,
-                    Done
-                } phase = WaitInit;
-
+                enum Phase { WaitBase, RunSeq, HighMagPan, FinalSettle, Done } phase = WaitBase;
                 QElapsedTimer totalTimer;
                 QElapsedTimer phaseTimer;
                 QElapsedTimer frameTimer;
-                struct rusage ruTotalStart{};
-                struct rusage ruPhaseStart{};
+                struct rusage ruStart{};
 
+                double anchorPtX = 0.0;
+                double anchorPtY = 0.0;
+                double fitZoom = 1.0;
+                double maxAnchorDriftPx = 0.0;
+
+                double baseReadyMs = -1.0;
                 double firstVisibleMs = -1.0;
-                double initialSharpMs = 0.0;
                 double finalSettleMs = 0.0;
-                double interactLatencyMs = 0.0;
-                bool firstInteractRecorded = false;
 
-                qint64 phaseUpBytesStart = 0;
-                qint64 phaseUpCountStart = 0;
-                qint64 totalUpBytes = 0;
-                qint64 totalUpCount = 0;
-                qint64 initUpBytes = 0;
-                qint64 initUpCount = 0;
-                double initOverdraw = 0.0;
-                double finalOverdraw = 0.0;
-
+                double minValidCovPct = 100.0;
+                double sumValidCovPct = 0.0;
+                double sumNativeCovPct = 0.0;
+                double sumFallbackCovPct = 0.0;
+                double sumOverdraw = 0.0;
+                int covSamples = 0;
+                int blankFrames = 0;
+                int partialFrames = 0;
                 int step = 0;
-                double panBaseMaxX = 0.0;
-                double panBaseMaxY = 0.0;
-                std::mt19937 rng{42};
+                int nextShotIdx = 0;
 
-                PhaseMetrics mZoomIn{"zoom_100_to_800"};
-                PhaseMetrics mZoomOut{"zoom_800_to_100"};
-                PhaseMetrics mRapid{"rapid_dir_changes"};
-                PhaseMetrics mPanUncached{"pan_uncached"};
-                PhaseMetrics mCombined{"combined_zoom_pan"};
-                PhaseMetrics mRandom{"random_nav"};
-                std::vector<double> allNavFrameMs;
+                qint64 postBaseUpBytesStart = 0;
+                qint64 postBaseUpCountStart = 0;
 
-                PhaseMetrics *activeMetrics() {
-                    switch (phase) {
-                        case Zoom100To800:    return &mZoomIn;
-                        case Zoom800To100:    return &mZoomOut;
-                        case RapidDirChanges: return &mRapid;
-                        case PanUncached:     return &mPanUncached;
-                        case CombinedZoomPan: return &mCombined;
-                        case RandomNav:       return &mRandom;
-                        default:              return nullptr;
-                    }
-                }
-
-                void beginPhase(Phase next, PdfViewItem *p) {
-                    phase = next;
-                    step = 0;
-                    phaseUpBytesStart = p->uploadBytesTotal();
-                    phaseUpCountStart = p->uploadCountTotal();
-                    getrusage(RUSAGE_SELF, &ruPhaseStart);
-                    phaseTimer.restart();
-                }
-
-                void endPhase(PhaseMetrics &m, PdfViewItem *p) {
-                    struct rusage ruNow{};
-                    getrusage(RUSAGE_SELF, &ruNow);
-                    m.wallMs = phaseTimer.nsecsElapsed() / 1e6;
-                    m.userMs = rusageToMs(ruNow.ru_utime) - rusageToMs(ruPhaseStart.ru_utime);
-                    m.sysMs  = rusageToMs(ruNow.ru_stime) - rusageToMs(ruPhaseStart.ru_stime);
-                    m.uploadBytes = p->uploadBytesTotal() - phaseUpBytesStart;
-                    m.uploadCount = p->uploadCountTotal() - phaseUpCountStart;
-                }
+                std::vector<double> zoomFrameMs;
+                std::vector<double> panFrameMs;
+                std::vector<double> cameraMs;
+                std::vector<double> syncMs;
             };
 
             auto st = std::make_shared<BenchState>();
-            getrusage(RUSAGE_SELF, &st->ruTotalStart);
-            getrusage(RUSAGE_SELF, &st->ruPhaseStart);
+            getrusage(RUSAGE_SELF, &st->ruStart);
             st->totalTimer.start();
             st->phaseTimer.start();
             st->frameTimer.start();
@@ -273,25 +169,23 @@ int main(int argc, char *argv[]) {
             auto *driver = new QTimer(win);
             driver->setInterval(8);
 
-            auto printReport = [st, win, pdf, startupFile, screenHz]() {
+            auto maybeSaveShot = [win, screenshotDir](const QString &name) {
+                if (screenshotDir.isEmpty()) return;
+                const QImage img = win->grabWindow();
+                if (!img.isNull()) {
+                    img.save(QDir(screenshotDir).filePath(name));
+                }
+            };
+
+            auto printReport = [st, win, pdf, startupFile, screenHz, suspendTestMode]() {
                 struct rusage ruEnd{};
                 getrusage(RUSAGE_SELF, &ruEnd);
                 const double wallMs = st->totalTimer.nsecsElapsed() / 1e6;
-                const double userMs = rusageToMs(ruEnd.ru_utime) - rusageToMs(st->ruTotalStart.ru_utime);
-                const double sysMs  = rusageToMs(ruEnd.ru_stime) - rusageToMs(st->ruTotalStart.ru_stime);
-                const double totalCpuMs = userMs + sysMs;
-                const double totalNavMs = st->mZoomIn.wallMs + st->mZoomOut.wallMs +
-                                          st->mRapid.wallMs + st->mPanUncached.wallMs +
-                                          st->mCombined.wallMs + st->mRandom.wallMs;
+                const double userMs = rusageToMs(ruEnd.ru_utime) - rusageToMs(st->ruStart.ru_utime);
+                const double sysMs  = rusageToMs(ruEnd.ru_stime) - rusageToMs(st->ruStart.ru_stime);
 
-                double peakCpuPct = 0.0;
-                for (const auto *pm : {&st->mZoomIn, &st->mZoomOut, &st->mRapid,
-                                       &st->mPanUncached, &st->mCombined, &st->mRandom}) {
-                    if (pm->wallMs > 0.0) {
-                        peakCpuPct = std::max(peakCpuPct, 100.0 * (pm->userMs + pm->sysMs) / pm->wallMs);
-                    }
-                }
-
+                uint64_t usefulUs = 0, wastedUs = 0, skippedStale = 0;
+                pdf->getEfficiencyStats(&usefulUs, &wastedUs, &skippedStale);
                 int wMax = 0, wNav = 0, wCur = 0;
                 pdf->getWorkerCaps(&wMax, &wNav, &wCur);
                 fv_perf_stats ps{};
@@ -300,15 +194,27 @@ int main(int argc, char *argv[]) {
                                                     ? win->rendererInterface()->graphicsApi()
                                                     : QSGRendererInterface::Unknown);
 
-                const double allP50 = percentile(st->allNavFrameMs, 0.50);
-                const double allP95 = percentile(st->allNavFrameMs, 0.95);
-                const double allP99 = percentile(st->allNavFrameMs, 0.99);
-                const double allMax = percentile(st->allNavFrameMs, 1.00);
-                const double navHz  = allP50 > 0.0 ? (1000.0 / allP50) : 0.0;
+                const double avgValid = st->covSamples > 0 ? st->sumValidCovPct / st->covSamples : 0.0;
+                const double avgNative = st->covSamples > 0 ? st->sumNativeCovPct / st->covSamples : 0.0;
+                const double avgFallback = st->covSamples > 0 ? st->sumFallbackCovPct / st->covSamples : 0.0;
+                const double avgOd = st->covSamples > 0 ? st->sumOverdraw / st->covSamples : 0.0;
+                const double missingPct = std::max(0.0, 100.0 - st->minValidCovPct);
+                const qint64 postUpBytes = pdf->uploadBytesTotal() - st->postBaseUpBytesStart;
+                const qint64 postUpCount = pdf->uploadCountTotal() - st->postBaseUpCountStart;
+
+                const double zP50 = percentile(st->zoomFrameMs, 0.50);
+                const double zP95 = percentile(st->zoomFrameMs, 0.95);
+                const double zP99 = percentile(st->zoomFrameMs, 0.99);
+                const double zMax = percentile(st->zoomFrameMs, 1.00);
+                const double pP50 = percentile(st->panFrameMs, 0.50);
+                const double pP95 = percentile(st->panFrameMs, 0.95);
+                const double pP99 = percentile(st->panFrameMs, 0.99);
+                const double pMax = percentile(st->panFrameMs, 1.00);
 
                 std::printf(
                     "{\n"
-                    "  \"benchmark_version\": \"2.0\",\n"
+                    "  \"benchmark_version\": \"3.0\",\n"
+                    "  \"mode\": \"%s\",\n"
                     "  \"git_commit\": \"%s\",\n"
                     "  \"rpm_release\": \"%s\",\n"
                     "  \"build_id\": \"%s\",\n"
@@ -318,174 +224,190 @@ int main(int argc, char *argv[]) {
                     "  \"worker_count_max\": %d,\n"
                     "  \"worker_count_nav\": %d,\n"
                     "  \"tile_size\": %d,\n"
+                    "  \"viewport_w\": %.0f,\n"
+                    "  \"viewport_h\": %.0f,\n"
+                    "  \"anchor_pt_x\": %.2f,\n"
+                    "  \"anchor_pt_y\": %.2f,\n"
+                    "  \"fit_zoom\": %.4f,\n"
+                    "  \"max_anchor_drift_px\": %.4f,\n"
                     "  \"screen_hz\": %.1f,\n"
                     "  \"target_frame_ms\": %.2f,\n"
-                    "  \"nav_achieved_hz\": %.1f,\n"
-                    "  \"nav_frame_ms_p50\": %.2f,\n"
-                    "  \"nav_frame_ms_p95\": %.2f,\n"
-                    "  \"nav_frame_ms_p99\": %.2f,\n"
-                    "  \"nav_frame_ms_max\": %.2f,\n"
-                    "  \"total_nav_ms\": %.1f,\n"
+                    "  \"zoom_achieved_hz\": %.1f,\n"
+                    "  \"zoom_frame_ms_p50\": %.2f,\n"
+                    "  \"zoom_frame_ms_p95\": %.2f,\n"
+                    "  \"zoom_frame_ms_p99\": %.2f,\n"
+                    "  \"zoom_frame_ms_max\": %.2f,\n"
+                    "  \"pan_achieved_hz\": %.1f,\n"
+                    "  \"pan_frame_ms_p50\": %.2f,\n"
+                    "  \"pan_frame_ms_p95\": %.2f,\n"
+                    "  \"pan_frame_ms_p99\": %.2f,\n"
+                    "  \"pan_frame_ms_max\": %.2f,\n"
+                    "  \"camera_ms_p50\": %.3f,\n"
+                    "  \"sync_submit_ms_p50\": %.3f,\n"
+                    "  \"first_visible_ms\": %.1f,\n"
+                    "  \"base_ready_ms\": %.1f,\n"
+                    "  \"final_settle_ms\": %.1f,\n"
+                    "  \"min_valid_coverage_pct\": %.2f,\n"
+                    "  \"avg_valid_coverage_pct\": %.2f,\n"
+                    "  \"missing_content_pct\": %.2f,\n"
+                    "  \"blank_frames\": %d,\n"
+                    "  \"partial_frames\": %d,\n"
+                    "  \"native_coverage_avg_pct\": %.2f,\n"
+                    "  \"fallback_coverage_avg_pct\": %.2f,\n"
+                    "  \"overdraw_avg\": %.3f,\n"
+                    "  \"post_base_upload_mb\": %.2f,\n"
+                    "  \"post_base_upload_count\": %lld,\n"
+                    "  \"gpu_base_mb\": %.2f,\n"
+                    "  \"gpu_tiles_mb\": %.2f,\n"
+                    "  \"gpu_budget_mb\": %d,\n"
+                    "  \"gpu_tiles\": %llu,\n"
+                    "  \"evictions\": %llu,\n"
+                    "  \"useful_render_ms\": %.1f,\n"
+                    "  \"wasted_render_ms\": %.1f,\n"
+                    "  \"skipped_stale_jobs\": %llu,\n"
                     "  \"total_wall_ms\": %.1f,\n"
                     "  \"total_cpu_user_ms\": %.1f,\n"
                     "  \"total_cpu_sys_ms\": %.1f,\n"
                     "  \"total_cpu_ms\": %.1f,\n"
-                    "  \"peak_phase_cpu_pct_1core\": %.1f,\n"
-                    "  \"first_visible_ms\": %.1f,\n"
-                    "  \"initial_sharp_ms\": %.1f,\n"
-                    "  \"interact_latency_ms\": %.2f,\n"
-                    "  \"final_settle_ms\": %.1f,\n"
-                    "  \"init_upload_mb\": %.2f,\n"
-                    "  \"init_upload_count\": %lld,\n"
-                    "  \"total_upload_mb\": %.2f,\n"
-                    "  \"total_upload_count\": %lld,\n"
-                    "  \"gpu_budget_mb\": %d,\n"
-                    "  \"gpu_used_mb\": %.2f,\n"
-                    "  \"gpu_tiles\": %llu,\n"
-                    "  \"evictions\": %llu,\n"
-                    "  \"overdraw_init\": %.3f,\n"
-                    "  \"overdraw_final\": %.3f,\n"
                     "  \"rss_mb\": %.1f,\n"
-                    "  \"sharp_final\": %s,\n"
-                    "  \"wayland_presentation_feedback\": \"unavailable (Qt 6.4 QQuickWindow does not expose wp_presentation handle; reporting frameSwapped)\",\n"
-                    "  \"gpu_util\": \"unavailable (no hardware GPU perf counters in sandbox)\",\n"
-                    "  \"phases\": {\n",
+                    "  \"pass_zero_blank\": %s,\n"
+                    "  \"sharp_final\": %s\n"
+                    "}\n",
+                    suspendTestMode ? "suspend_render_10s" : "center_anchored_pyramid",
                     FOLVO_GIT_COMMIT, FOLVO_RPM_RELEASE, FOLVO_BUILD_ID,
                     api.toUtf8().constData(),
                     pdf->gpuDevice().toUtf8().constData(),
                     startupFile.toUtf8().constData(),
                     wMax, wNav, pdf->tileSize(),
-                    screenHz, 1000.0 / screenHz, navHz,
-                    allP50, allP95, allP99, allMax,
-                    totalNavMs, wallMs, userMs, sysMs, totalCpuMs, peakCpuPct,
-                    st->firstVisibleMs, st->initialSharpMs, st->interactLatencyMs, st->finalSettleMs,
-                    st->initUpBytes / (1024.0 * 1024.0), static_cast<long long>(st->initUpCount),
-                    pdf->uploadBytesTotal() / (1024.0 * 1024.0), static_cast<long long>(pdf->uploadCountTotal()),
-                    pdf->gpuBudgetMB(),
+                    pdf->width(), pdf->height(),
+                    st->anchorPtX, st->anchorPtY, st->fitZoom, st->maxAnchorDriftPx,
+                    screenHz, 1000.0 / screenHz,
+                    zP50 > 0.0 ? 1000.0 / zP50 : 0.0, zP50, zP95, zP99, zMax,
+                    pP50 > 0.0 ? 1000.0 / pP50 : 0.0, pP50, pP95, pP99, pMax,
+                    percentile(st->cameraMs, 0.50), percentile(st->syncMs, 0.50),
+                    st->firstVisibleMs, st->baseReadyMs, st->finalSettleMs,
+                    st->minValidCovPct, avgValid, missingPct,
+                    st->blankFrames, st->partialFrames,
+                    avgNative, avgFallback, avgOd,
+                    postUpBytes / (1024.0 * 1024.0), static_cast<long long>(postUpCount),
+                    pdf->baseUsedBytes() / (1024.0 * 1024.0),
                     pdf->gpuUsedBytes() / (1024.0 * 1024.0),
+                    pdf->gpuBudgetMB(),
                     static_cast<unsigned long long>(pdf->gpuTileCount()),
                     static_cast<unsigned long long>(pdf->evictionsTotal()),
-                    st->initOverdraw, st->finalOverdraw,
+                    usefulUs / 1000.0, wastedUs / 1000.0,
+                    static_cast<unsigned long long>(skippedStale),
+                    wallMs, userMs, sysMs, userMs + sysMs,
                     ps.rss_bytes / (1024.0 * 1024.0),
+                    (st->blankFrames == 0 && st->partialFrames == 0 && st->minValidCovPct >= 99.99) ? "true" : "false",
                     pdf->isCurrentViewSharp() ? "true" : "false");
-
-                st->mZoomIn.printJson(true);
-                st->mZoomOut.printJson(true);
-                st->mRapid.printJson(true);
-                st->mPanUncached.printJson(true);
-                st->mCombined.printJson(true);
-                st->mRandom.printJson(false);
-
-                std::printf("  }\n}\n");
                 std::fflush(stdout);
                 QCoreApplication::exit(0);
             };
 
-            auto advanceStep = [st, pdf, driver, printReport]() {
-                const double elapsed = st->phaseTimer.nsecsElapsed() / 1e6;
-                const double initTimeout = 25000.0;
+            /* Center-anchored zoom stops: Fit -> 100 -> 200 -> 400 -> 800 -> 1600 -> 3200 -> back to Fit */
+            const std::vector<double> zoomStops = {
+                -1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0, -1.0
+            };
+            const std::vector<std::pair<double, const char *>> shotStops = {
+                {1.0, "shot_100.png"}, {4.0, "shot_400.png"}, {16.0, "shot_1600.png"}, {32.0, "shot_3200.png"}
+            };
 
-                if (st->phase == BenchState::WaitInit) {
+            auto advanceStep = [st, pdf, driver, printReport, maybeSaveShot, suspendTestMode, zoomStops, shotStops]() {
+                const double elapsed = st->phaseTimer.nsecsElapsed() / 1e6;
+
+                if (st->phase == BenchState::WaitBase) {
                     if (st->firstVisibleMs < 0.0 && pdf->isAnyContentVisible()) {
                         st->firstVisibleMs = elapsed;
                     }
-                    if (pdf->hasDocument() && (pdf->isCurrentViewSharp() || elapsed > initTimeout)) {
-                        st->initialSharpMs = elapsed;
+                    if (pdf->hasDocument() && (pdf->isBaseReady() || elapsed > 15000.0)) {
+                        st->baseReadyMs = elapsed;
                         if (st->firstVisibleMs < 0.0) st->firstVisibleMs = elapsed;
-                        st->initUpBytes = pdf->uploadBytesTotal();
-                        st->initUpCount = pdf->uploadCountTotal();
-                        st->initOverdraw = pdf->lastOverdrawRatio();
-                        st->beginPhase(BenchState::Zoom100To800, pdf);
-                        pdf->setZoomImmediate(1.0f, pdf->width() * 0.5, pdf->height() * 0.5);
-                        pdf->zoomByAt(1.0, pdf->width() * 0.5, pdf->height() * 0.5);
+                        pdf->getPageCenterPt(0, &st->anchorPtX, &st->anchorPtY);
+                        pdf->fitPage();
+                        st->fitZoom = pdf->zoom();
+                        pdf->setZoomAnchoredToPagePoint(0, static_cast<float>(st->fitZoom),
+                                                        st->anchorPtX, st->anchorPtY);
+                        st->postBaseUpBytesStart = pdf->uploadBytesTotal();
+                        st->postBaseUpCountStart = pdf->uploadCountTotal();
+                        maybeSaveShot(QStringLiteral("shot_fit.png"));
+                        if (suspendTestMode) pdf->setHighResSuspended(true);
+                        st->phase = BenchState::RunSeq;
+                        st->step = 0;
+                        st->phaseTimer.restart();
                     } else {
                         pdf->update();
                     }
-                } else if (st->phase == BenchState::Zoom100To800) {
-                    const double dur = 2000.0;
-                    const double t = std::clamp(elapsed / dur, 0.0, 1.0);
-                    const float z = static_cast<float>(1.0 * std::pow(8.0, t));
-                    pdf->zoomByAt(z / std::max(0.01f, pdf->zoom()), pdf->width() * 0.5, pdf->height() * 0.5);
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mZoomIn, pdf);
-                        st->beginPhase(BenchState::Zoom800To100, pdf);
-                    }
-                } else if (st->phase == BenchState::Zoom800To100) {
-                    const double dur = 2000.0;
-                    const double t = std::clamp(elapsed / dur, 0.0, 1.0);
-                    const float z = static_cast<float>(8.0 * std::pow(1.0 / 8.0, t));
-                    pdf->zoomByAt(z / std::max(0.01f, pdf->zoom()), pdf->width() * 0.5, pdf->height() * 0.5);
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mZoomOut, pdf);
-                        st->beginPhase(BenchState::RapidDirChanges, pdf);
-                    }
-                } else if (st->phase == BenchState::RapidDirChanges) {
-                    const double dur = 1500.0;
-                    const int s = st->step++;
-                    const double dir = ((s / 6) % 2 == 0) ? 1.0 : -1.0;
-                    pdf->zoomByAt(dir > 0 ? 1.05 : (1.0 / 1.05), pdf->width() * 0.5, pdf->height() * 0.5);
-                    pdf->panBy(dir * 32.0, -dir * 24.0);
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mRapid, pdf);
-                        st->beginPhase(BenchState::PanUncachedSetup, pdf);
-                        pdf->setZoomImmediate(3.0f, pdf->width() * 0.5, pdf->height() * 0.5);
-                        pdf->getScrollBounds(&st->panBaseMaxX, &st->panBaseMaxY);
-                        pdf->scrollToAbs(0.0, 0.0);
-                    }
-                } else if (st->phase == BenchState::PanUncachedSetup) {
-                    if (elapsed >= 350.0 || pdf->isCurrentViewSharp()) {
-                        st->beginPhase(BenchState::PanUncached, pdf);
-                        pdf->setNavMode(true);
+                } else if (st->phase == BenchState::RunSeq) {
+                    const double totalDur = suspendTestMode ? 10000.0 : 8000.0;
+                    const double t = std::clamp(elapsed / totalDur, 0.0, 1.0);
+                    float targetZ = static_cast<float>(st->fitZoom);
+                    if (suspendTestMode) {
+                        /* 10s suspended-render stress: 100%->3200%, zoom out, reversals, aggressive diagonal pan */
+                        if (t < 0.35) {
+                            targetZ = static_cast<float>(1.0 * std::pow(32.0, t / 0.35));
+                            pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
+                        } else if (t < 0.65) {
+                            targetZ = static_cast<float>(32.0 * std::pow(1.0 / 32.0, (t - 0.35) / 0.30));
+                            pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
+                        } else {
+                            targetZ = static_cast<float>(2.0 + 10.0 * (0.5 + 0.5 * std::sin((t - 0.65) * 28.0)));
+                            pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
+                            double mx = 0.0, my = 0.0;
+                            pdf->getScrollBounds(&mx, &my);
+                            pdf->scrollToAbs(mx * (0.5 + 0.5 * std::cos(t * 25.0)),
+                                             my * (0.5 + 0.5 * std::sin(t * 19.0)));
+                        }
                     } else {
-                        pdf->update();
+                        /* Smooth center-anchored interpolation across exact stops */
+                        const double pos = t * static_cast<double>(zoomStops.size() - 1);
+                        const size_t i0 = std::min(zoomStops.size() - 2, static_cast<size_t>(pos));
+                        const double frac = pos - static_cast<double>(i0);
+                        const double z0 = (zoomStops[i0] < 0.0) ? st->fitZoom : zoomStops[i0];
+                        const double z1 = (zoomStops[i0 + 1] < 0.0) ? st->fitZoom : zoomStops[i0 + 1];
+                        targetZ = static_cast<float>(z0 * std::pow(z1 / z0, frac));
+                        pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
+                        const double drift = pdf->measureAnchorDriftPx(0, st->anchorPtX, st->anchorPtY);
+                        if (drift > st->maxAnchorDriftPx) st->maxAnchorDriftPx = drift;
+
+                        if (st->nextShotIdx < static_cast<int>(shotStops.size()) && t <= 0.55) {
+                            const double want = shotStops[st->nextShotIdx].first;
+                            if (targetZ >= want * 0.96) {
+                                maybeSaveShot(QString::fromLatin1(shotStops[st->nextShotIdx].second));
+                                st->nextShotIdx++;
+                            }
+                        }
                     }
-                } else if (st->phase == BenchState::PanUncached) {
-                    /* Sweep across entire 3.0x document bounds, explicitly leaving cached region */
-                    const double dur = 2500.0;
-                    const double t = std::clamp(elapsed / dur, 0.0, 1.0);
-                    const double x = t * st->panBaseMaxX;
-                    const double y = std::fmod(t * 3.0, 1.0) * st->panBaseMaxY;
-                    pdf->scrollToAbs(x, y);
-                    /* Periodically allow uncached tile generation so uploads are PROVEN */
-                    if ((st->step++ % 4) == 0) pdf->forceZoomSettleNow();
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mPanUncached, pdf);
-                        st->beginPhase(BenchState::CombinedZoomPan, pdf);
+
+                    if (elapsed >= totalDur) {
+                        st->phase = BenchState::HighMagPan;
+                        st->step = 0;
+                        st->phaseTimer.restart();
+                        pdf->setZoomAnchoredToPagePoint(0, 4.0f, st->anchorPtX, st->anchorPtY);
                     }
-                } else if (st->phase == BenchState::CombinedZoomPan) {
-                    const double dur = 2000.0;
-                    const double t = std::clamp(elapsed / dur, 0.0, 1.0);
-                    const float z = static_cast<float>(1.5 + 2.5 * (0.5 + 0.5 * std::sin(t * 6.28318)));
-                    pdf->zoomByAt(z / std::max(0.01f, pdf->zoom()), pdf->width() * 0.5, pdf->height() * 0.5);
+                } else if (st->phase == BenchState::HighMagPan) {
+                    const double panDur = 2500.0;
+                    const double t = std::clamp(elapsed / panDur, 0.0, 1.0);
                     double mx = 0.0, my = 0.0;
                     pdf->getScrollBounds(&mx, &my);
-                    pdf->scrollToAbs(mx * (0.5 + 0.5 * std::cos(t * 6.28318)),
-                                     my * (0.5 + 0.5 * std::sin(t * 4.0)));
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mCombined, pdf);
-                        st->beginPhase(BenchState::RandomNav, pdf);
-                    }
-                } else if (st->phase == BenchState::RandomNav) {
-                    const double dur = 2000.0;
-                    if ((st->step++ % 10) == 0) {
-                        std::uniform_real_distribution<float> zDist(0.5f, 6.0f);
-                        std::uniform_real_distribution<double> uDist(0.0, 1.0);
-                        pdf->setZoomImmediate(zDist(st->rng), pdf->width() * 0.5, pdf->height() * 0.5);
-                        double mx = 0.0, my = 0.0;
-                        pdf->getScrollBounds(&mx, &my);
-                        pdf->scrollToAbs(mx * uDist(st->rng), my * uDist(st->rng));
-                    } else {
-                        pdf->panBy(12.0, 8.0);
-                    }
-                    if (elapsed >= dur) {
-                        st->endPhase(st->mRandom, pdf);
-                        st->beginPhase(BenchState::FinalSettle, pdf);
+                    const double cx = mx * 0.5;
+                    const double cy = my * 0.5;
+                    const double rx = mx * 0.38;
+                    const double ry = my * 0.38;
+                    pdf->scrollToAbs(cx + rx * std::cos(t * 6.28318 * 1.5),
+                                     cy + ry * std::sin(t * 6.28318 * 2.0));
+                    if (st->step == 10) maybeSaveShot(QStringLiteral("shot_pan_400.png"));
+                    st->step++;
+                    if (elapsed >= panDur) {
+                        st->phase = BenchState::FinalSettle;
+                        st->phaseTimer.restart();
+                        if (suspendTestMode) pdf->setHighResSuspended(false);
+                        pdf->setZoomAnchoredToPagePoint(0, 1.0f, st->anchorPtX, st->anchorPtY);
                         pdf->forceZoomSettleNow();
                     }
                 } else if (st->phase == BenchState::FinalSettle) {
-                    if (pdf->isCurrentViewSharp() || elapsed > initTimeout) {
+                    if (pdf->isCurrentViewSharp() || elapsed > 12000.0) {
                         st->finalSettleMs = elapsed;
-                        st->finalOverdraw = pdf->lastOverdrawRatio();
                         st->phase = BenchState::Done;
                         driver->stop();
                         printReport();
@@ -498,22 +420,29 @@ int main(int argc, char *argv[]) {
             QObject::connect(win, &QQuickWindow::frameSwapped, pdf, [st, pdf, advanceStep]() {
                 const double dt = st->frameTimer.nsecsElapsed() / 1e6;
                 st->frameTimer.restart();
-                if (auto *pm = st->activeMetrics()) {
-                    if (!st->firstInteractRecorded && st->phase == BenchState::Zoom100To800) {
-                        st->interactLatencyMs = st->phaseTimer.nsecsElapsed() / 1e6;
-                        st->firstInteractRecorded = true;
-                    }
-                    pm->recordFrame(dt, pdf->lastCameraMs(), pdf->lastFrameMs(),
-                                    pdf->sharpCoveragePct(), pdf->lastOverdrawRatio());
-                    st->allNavFrameMs.push_back(dt);
+                if (st->phase == BenchState::RunSeq || st->phase == BenchState::HighMagPan) {
+                    const double vc = pdf->validCoveragePct();
+                    const double nc = pdf->nativeCoveragePct();
+                    const double fc = pdf->fallbackCoveragePct();
+                    if (vc < st->minValidCovPct) st->minValidCovPct = vc;
+                    st->sumValidCovPct += vc;
+                    st->sumNativeCovPct += nc;
+                    st->sumFallbackCovPct += fc;
+                    st->sumOverdraw += pdf->lastOverdrawRatio();
+                    st->covSamples++;
+                    if (vc < 1.0) st->blankFrames++;
+                    else if (vc < 99.99) st->partialFrames++;
+
+                    st->cameraMs.push_back(pdf->lastCameraMs());
+                    st->syncMs.push_back(pdf->lastFrameMs());
+                    if (st->phase == BenchState::RunSeq) st->zoomFrameMs.push_back(dt);
+                    else st->panFrameMs.push_back(dt);
                     advanceStep();
                 }
             });
 
             QObject::connect(driver, &QTimer::timeout, win, [st, advanceStep]() {
-                if (st->phase == BenchState::WaitInit ||
-                    st->phase == BenchState::PanUncachedSetup ||
-                    st->phase == BenchState::FinalSettle) {
+                if (st->phase == BenchState::WaitBase || st->phase == BenchState::FinalSettle) {
                     advanceStep();
                 }
             });
