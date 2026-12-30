@@ -399,7 +399,7 @@ fv_tile_buf *fv_preview_get_or_queue(fv_doc *doc, int page, int target_width, in
                                      uint64_t view_gen) {
     if (!doc || page < 0 || page >= fv_page_count(doc)) return NULL;
     if (target_width < 64) target_width = 64;
-    if (target_width > 640) target_width = 640;
+    if (target_width > 1280) target_width = 1280;
 
     fv_tile_key key;
     key.page = page;
