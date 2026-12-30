@@ -5,6 +5,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSGRendererInterface>
 #include <QStringList>
 #include <QTimer>
@@ -129,25 +130,14 @@ int main(int argc, char *argv[]) {
             st->phaseTimer.start();
             st->frameTimer.start();
 
+            const double screenHz = (win->screen() && win->screen()->refreshRate() > 1.0)
+                                        ? win->screen()->refreshRate()
+                                        : 60.0;
+
             auto *driver = new QTimer(win);
-            driver->setInterval(16);
+            driver->setInterval(10);
 
-            QObject::connect(win, &QQuickWindow::frameSwapped, pdf, [st, pdf]() {
-                const double dt = st->frameTimer.nsecsElapsed() / 1e6;
-                st->frameTimer.restart();
-                st->allFrameMs.push_back(dt);
-                if (st->phase == BenchState::ZoomInteract) {
-                    if (!st->firstInteractFrame) {
-                        st->interactLatencyMs = st->phaseTimer.nsecsElapsed() / 1e6;
-                        st->firstInteractFrame = true;
-                    }
-                    st->zoomFrameMs.push_back(dt);
-                } else if (st->phase == BenchState::PanSweep) {
-                    st->panFrameMs.push_back(dt);
-                }
-            });
-
-            QObject::connect(driver, &QTimer::timeout, win, [st, win, pdf, driver, startupFile]() {
+            auto advanceStep = [st, win, pdf, driver, startupFile, screenHz]() {
                 const double timeoutMs = 25000.0;
                 if (st->phase == BenchState::WaitInitSharp) {
                     if (pdf->hasDocument() && (pdf->isCurrentViewSharp() || st->phaseTimer.elapsed() > timeoutMs)) {
@@ -159,12 +149,14 @@ int main(int argc, char *argv[]) {
                         st->firstInteractFrame = false;
                         st->phaseTimer.restart();
                         pdf->resetUploadCounters();
+                        pdf->zoomByAt(1.06, pdf->width() * 0.5, pdf->height() * 0.5);
+                        st->step++;
                     } else {
                         pdf->update();
                     }
                 } else if (st->phase == BenchState::ZoomInteract) {
-                    if (st->step < 8) {
-                        pdf->zoomByAt(1.16, pdf->width() * 0.5, pdf->height() * 0.5);
+                    if (st->step < 24) {
+                        pdf->zoomByAt(1.045, pdf->width() * 0.5, pdf->height() * 0.5);
                         st->step++;
                     } else {
                         st->upZoomInteract = pdf->uploadBytesTotal();
@@ -172,11 +164,13 @@ int main(int argc, char *argv[]) {
                         st->phase = BenchState::PanSweep;
                         st->step = 0;
                         pdf->resetUploadCounters();
+                        pdf->panBy(24.0, 18.0);
+                        st->step++;
                     }
                 } else if (st->phase == BenchState::PanSweep) {
-                    if (st->step < 16) {
-                        const double dx = (st->step < 8) ? 60.0 : -60.0;
-                        const double dy = (st->step < 8) ? 45.0 : -45.0;
+                    if (st->step < 32) {
+                        const double dx = (st->step < 16) ? 24.0 : -24.0;
+                        const double dy = (st->step < 16) ? 18.0 : -18.0;
                         pdf->panBy(dx, dy);
                         st->step++;
                     } else {
@@ -202,6 +196,11 @@ int main(int argc, char *argv[]) {
                         const double sysMs  = rusageToMs(ruEnd.ru_stime) - rusageToMs(st->ruStart.ru_stime);
                         const double cpuPct = wallMs > 0.0 ? (100.0 * (userMs + sysMs) / wallMs) : 0.0;
 
+                        const double zoomMed = percentile(st->zoomFrameMs, 0.50);
+                        const double panMed  = percentile(st->panFrameMs, 0.50);
+                        const double zoomHz  = zoomMed > 0.0 ? (1000.0 / zoomMed) : 0.0;
+                        const double panHz   = panMed > 0.0 ? (1000.0 / panMed) : 0.0;
+
                         fv_perf_stats ps{};
                         pdf->getDocStats(&ps);
                         const QString api = apiToString(win->rendererInterface()
@@ -212,6 +211,10 @@ int main(int argc, char *argv[]) {
                             "{\n"
                             "  \"backend\": \"%s\",\n"
                             "  \"file\": \"%s\",\n"
+                            "  \"screen_hz\": %.1f,\n"
+                            "  \"target_frame_ms\": %.2f,\n"
+                            "  \"zoom_achieved_hz\": %.1f,\n"
+                            "  \"pan_achieved_hz\": %.1f,\n"
                             "  \"gpu_budget_mb\": %d,\n"
                             "  \"gpu_used_mb\": %.2f,\n"
                             "  \"gpu_tiles\": %llu,\n"
@@ -243,6 +246,7 @@ int main(int argc, char *argv[]) {
                             "}\n",
                             api.toUtf8().constData(),
                             startupFile.toUtf8().constData(),
+                            screenHz, 1000.0 / screenHz, zoomHz, panHz,
                             pdf->gpuBudgetMB(),
                             pdf->gpuUsedBytes() / (1024.0 * 1024.0),
                             static_cast<unsigned long long>(pdf->gpuTileCount()),
@@ -257,8 +261,7 @@ int main(int argc, char *argv[]) {
                             percentile(st->allFrameMs, 0.50),
                             percentile(st->allFrameMs, 0.95),
                             percentile(st->allFrameMs, 1.00),
-                            percentile(st->zoomFrameMs, 0.50),
-                            percentile(st->panFrameMs, 0.50),
+                            zoomMed, panMed,
                             st->overdrawInit, st->overdrawZoom, st->overdrawPan, st->overdrawFinal,
                             ps.rss_bytes / (1024.0 * 1024.0),
                             pdf->isCurrentViewSharp() ? "true" : "false");
@@ -267,6 +270,29 @@ int main(int argc, char *argv[]) {
                     } else {
                         pdf->update();
                     }
+                }
+            };
+
+            QObject::connect(win, &QQuickWindow::frameSwapped, pdf, [st, advanceStep]() {
+                const double dt = st->frameTimer.nsecsElapsed() / 1e6;
+                st->frameTimer.restart();
+                st->allFrameMs.push_back(dt);
+                if (st->phase == BenchState::ZoomInteract) {
+                    if (!st->firstInteractFrame) {
+                        st->interactLatencyMs = st->phaseTimer.nsecsElapsed() / 1e6;
+                        st->firstInteractFrame = true;
+                    }
+                    st->zoomFrameMs.push_back(dt);
+                    advanceStep();
+                } else if (st->phase == BenchState::PanSweep) {
+                    st->panFrameMs.push_back(dt);
+                    advanceStep();
+                }
+            });
+
+            QObject::connect(driver, &QTimer::timeout, win, [st, advanceStep]() {
+                if (st->phase == BenchState::WaitInitSharp || st->phase == BenchState::WaitSettleSharp) {
+                    advanceStep();
                 }
             });
             driver->start();

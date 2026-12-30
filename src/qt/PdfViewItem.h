@@ -136,12 +136,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent *event) override;
     void hoverMoveEvent(QHoverEvent *event) override;
 
-private slots:
-    void onZoomSettled();
-    void updatePerfHud();
-    void onSceneGraphInvalidated();
-
-private:
+public:
     struct TileKey {
         int page = -1;
         int rotation = 0;
@@ -158,6 +153,13 @@ private:
                    dark == o.dark && isPreview == o.isPreview;
         }
     };
+
+private slots:
+    void onZoomSettled();
+    void updatePerfHud();
+    void onSceneGraphInvalidated();
+
+private:
 
     friend inline size_t qHash(const TileKey &k, size_t seed = 0) {
         size_t h = qHash(k.page, seed);

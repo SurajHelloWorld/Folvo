@@ -35,6 +35,12 @@ struct PageNodes {
     QSGNode *exactLayer = nullptr;
     QSGNode *fallbackLayer = nullptr;
     QSGNode *searchLayer = nullptr;
+    uint64_t lastNodeKey = 0;
+    bool lastAllExact = false;
+    bool lastZoomSettling = false;
+    bool nodesValid = false;
+    bool lastSharp = false;
+    QVector<PdfViewItem::TileKey> pinnedKeys;
 };
 
 struct SceneRoot : public QSGNode {
@@ -982,10 +988,39 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         const int centerTx = (vtx0 + vtx1) / 2;
         const int centerTy = (vty0 + vty1) / 2;
 
+        /* Fast path for 180Hz-240Hz pan/zoom: if the exact visible tile keys are unchanged
+         * and all required nodes are already built, ONLY the QSGTransformNode matrix above
+         * was updated — zero node delete/new, zero hash-crop work, zero GPU uploads! */
+        const uint64_t nodeKey = hashSubmitState(
+            p, m_searchIdx, m_zoomSettling ? 0 : zoomQ, m_rotation,
+            m_layerRev ^ (m_darkMode ? 0x9e3779b9ULL : 0ULL) ^ static_cast<uint64_t>(m_searchHits.size()),
+            vtx0, vty0, vtx1, vty1);
+        if (pn.nodesValid && pn.lastNodeKey == nodeKey &&
+            (pn.lastAllExact || (m_zoomSettling && pn.lastZoomSettling))) {
+            bool allStillResident = true;
+            for (const auto &pk : pn.pinnedKeys) {
+                auto pit = m_gpuPool.find(pk);
+                if (pit != m_gpuPool.end()) {
+                    pit.value().usedThisFrame = true;
+                    pit.value().lastUsedTick = tick;
+                    m_gpuHitsTotal.fetch_add(1);
+                } else {
+                    allStillResident = false;
+                    break;
+                }
+            }
+            if (allStillResident) {
+                if (!pn.lastSharp) allVisibleSharp = false;
+                texturedArea += (vx1Pt > vx0Pt && vy1Pt > vy0Pt) ? (vx1Pt - vx0Pt) * (vy1Pt - vy0Pt) : 0.0;
+                continue;
+            }
+        }
+
         QVector<bool> covered(cols * rows, false);
 
         SceneRoot::clearChildren(pn.exactLayer);
         SceneRoot::clearChildren(pn.fallbackLayer);
+        pn.pinnedKeys.clear();
 
         bool anyMissing = false;
 
@@ -1044,6 +1079,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     node->setFiltering(QSGTexture::Nearest);
                     node->setRect(QRectF(dxPt, dyPt, dwPt, dhPt));
                     pn.exactLayer->appendChildNode(node);
+                    pn.pinnedKeys.push_back(key);
 
                     const double ix0 = std::max(vx0Pt, dxPt);
                     const double ix1 = std::min(vx1Pt, dxPt + dwPt);
@@ -1166,6 +1202,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                                 node->setSourceRect(QRectF(sx0, sy0, sw, sh));
                                 node->setRect(QRectF(ix0, iy0, ix1 - ix0, iy1 - iy0));
                                 pn.fallbackLayer->appendChildNode(node);
+                                pn.pinnedKeys.push_back(fkey);
 
                                 const double vx0 = std::max(vx0Pt, ix0);
                                 const double vx1 = std::min(vx1Pt, ix1);
@@ -1187,6 +1224,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                         node->setSourceRect(QRectF(sx0, sy0, sw, sh));
                         node->setRect(QRectF(cx0Pt, cy0Pt, cx1Pt - cx0Pt, cy1Pt - cy0Pt));
                         pn.fallbackLayer->appendChildNode(node);
+                        pn.pinnedKeys.push_back(TileKey{p, m_rotation, 0, 0, 0, m_layerRev, m_darkMode, true});
 
                         const double vx0 = std::max(vx0Pt, cx0Pt);
                         const double vx1 = std::min(vx1Pt, cx1Pt);
@@ -1207,6 +1245,12 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             pn.searchLayer->appendChildNode(new QSGSimpleRectNode(
                 QRectF(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0), col));
         }
+
+        pn.lastNodeKey = nodeKey;
+        pn.lastAllExact = !anyMissing;
+        pn.lastZoomSettling = m_zoomSettling;
+        pn.lastSharp = !anyMissing;
+        pn.nodesValid = true;
     }
 
     root->removePagesNotIn(visiblePages);
