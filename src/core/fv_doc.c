@@ -50,11 +50,19 @@ fv_config fv_config_for_tier(fv_hw_tier tier) {
 
 static int detect_worker_count(int requested) {
     if (requested > 0) return requested > 16 ? 16 : requested;
+    const char *env_w = getenv("FOLVO_WORKERS");
+    if (env_w && *env_w) {
+        int ew = atoi(env_w);
+        if (ew >= 1 && ew <= 16) return ew;
+    }
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n <= 1) return 1;
-    long w = n - 1;
-    if (w < 1) w = 1;
-    if (w > 8) w = 8;
+    /* MuPDF's cloned contexts share global store/cache/alloc locks, so >4 workers
+     * causes heavy kernel futex contention (high cpu_sys_ms) on dense CAD PDFs. */
+    long w = n / 2;
+    if (w < 2) w = 2;
+    if (w > 4) w = 4;
+    if (w > n) w = n;
     return (int)w;
 }
 

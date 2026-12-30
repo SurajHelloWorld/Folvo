@@ -29,7 +29,7 @@ class PdfViewItem : public QQuickItem {
     Q_PROPERTY(int pageCount READ pageCount NOTIFY documentChanged)
     Q_PROPERTY(int currentPage READ currentPage WRITE setCurrentPage NOTIFY currentPageChanged)
     Q_PROPERTY(float zoom READ zoom NOTIFY zoomChanged)
-    Q_PROPERTY(int rotation READ rotation NOTIFY rotationChanged)
+    Q_PROPERTY(int pageRotation READ pageRotation NOTIFY rotationChanged)
     Q_PROPERTY(bool darkMode READ darkMode WRITE setDarkMode NOTIFY darkModeChanged)
     Q_PROPERTY(bool showPerf READ showPerf WRITE setShowPerf NOTIFY showPerfChanged)
     Q_PROPERTY(int gpuBudgetMB READ gpuBudgetMB WRITE setGpuBudgetMB NOTIFY gpuBudgetChanged)
@@ -54,7 +54,7 @@ public:
     int pageCount() const { return m_pageCount; }
     int currentPage() const { return m_currentPage; }
     float zoom() const { return m_zoom; }
-    int rotation() const { return m_rotation; }
+    int pageRotation() const { return m_rotation; }
     bool darkMode() const { return m_darkMode; }
     bool showPerf() const { return m_showPerf; }
     int gpuBudgetMB() const { return m_gpuBudgetMB; }
