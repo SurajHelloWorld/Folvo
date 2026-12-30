@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Folvo
+Comment=Fast, clean, minimal PDF reader powered by Folvo Core
+Exec=folvo-gui %f
+Terminal=false
+Type=Application
+MimeType=application/pdf;
+Categories=Office;Viewer;

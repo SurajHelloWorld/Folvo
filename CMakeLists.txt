@@ -1,0 +1,64 @@
+cmake_minimum_required(VERSION 3.16)
+project(folvo C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+
+pkg_check_modules(MUPDF REQUIRED mupdf)
+pkg_check_modules(GTK4 REQUIRED gtk4)
+pkg_check_modules(TESSERACT REQUIRED tesseract)
+pkg_check_modules(HARFBUZZ REQUIRED harfbuzz)
+
+# ── libfolvo: Folvo Core rendering & PDF engine (UI-agnostic) ────
+add_library(folvo_core STATIC
+    src/core/fv_locks.c
+    src/core/fv_cache.c
+    src/core/fv_doc.c
+    src/core/fv_render.c
+    src/core/fv_text.c
+    src/core/fv_ocr.c
+    src/core/fv_annot.c
+    src/core/fv_edit.c
+    src/core/fv_state.c
+)
+set_target_properties(folvo_core PROPERTIES OUTPUT_NAME folvo)
+
+target_include_directories(folvo_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${MUPDF_INCLUDE_DIRS}
+    ${TESSERACT_INCLUDE_DIRS}
+)
+
+target_compile_options(folvo_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+
+target_link_libraries(folvo_core PUBLIC
+    ${MUPDF_STATIC_LIBRARIES}
+    ${HARFBUZZ_LIBRARIES}
+    ${TESSERACT_LIBRARIES}
+    Threads::Threads
+    m
+)
+target_link_directories(folvo_core PUBLIC
+    ${MUPDF_STATIC_LIBRARY_DIRS}
+    ${TESSERACT_LIBRARY_DIRS}
+)
+
+# ── folvo: CLI inspector, editor, OCR, and benchmark tool ────────
+add_executable(folvo src/cli/main.c)
+target_compile_options(folvo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(folvo PRIVATE folvo_core)
+
+# ── folvo-gui: Folvo desktop PDF reader (GTK4) ───────────────────
+add_executable(folvo-gui src/ui/main.c)
+target_include_directories(folvo-gui PRIVATE ${GTK4_INCLUDE_DIRS})
+target_compile_options(folvo-gui PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(folvo-gui PRIVATE folvo_core ${GTK4_LIBRARIES})
+target_link_directories(folvo-gui PRIVATE ${GTK4_LIBRARY_DIRS})
+
+# ── test_core: Folvo Core integration tests ──────────────────────
+add_executable(test_core tests/test_core.c)
+target_compile_options(test_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(test_core PRIVATE folvo_core)
