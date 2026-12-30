@@ -144,6 +144,7 @@ public:
     QString gpuDevice() const { return m_gpuDevice; }
     void getWorkerCaps(int *outMax, int *outNav, int *outCur) const;
     void getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uint64_t *skippedStale) const;
+    void getPerfCounters(fv_render_perf_counters *out) const;
     void setNavMode(bool navigating);
     void setHighResSuspended(bool suspended);
     bool isHighResSuspended() const { return m_highResSuspended.load(); }

@@ -210,8 +210,21 @@ void           fv_tile_unref(fv_tile_buf *t);
 uint64_t fv_render_begin_frame(fv_doc *doc);
 void     fv_render_set_nav_mode(fv_doc *doc, bool navigating);
 void     fv_render_get_worker_caps(const fv_doc *doc, int *out_max, int *out_nav, int *out_cur);
+typedef struct fv_render_perf_counters {
+    uint64_t useful_cpu_us;        /* CLOCK_THREAD_CPUTIME_ID for committed active/adjacent jobs */
+    uint64_t stale_cached_cpu_us;  /* CLOCK_THREAD_CPUTIME_ID for older-gen jobs kept in cache */
+    uint64_t wasted_cpu_us;        /* CLOCK_THREAD_CPUTIME_ID for truly discarded jobs */
+    uint64_t jobs_rendered;
+    uint64_t jobs_stale_cached;
+    uint64_t jobs_discarded;
+    uint64_t jobs_skipped_stale;
+    uint64_t jobs_dedup_pending;
+    uint64_t jobs_dedup_inflight;
+} fv_render_perf_counters;
+
 void     fv_render_get_efficiency_stats(const fv_doc *doc, uint64_t *out_useful_us,
                                         uint64_t *out_wasted_us, uint64_t *out_skipped_stale);
+void     fv_render_get_perf_counters(const fv_doc *doc, fv_render_perf_counters *out);
 
 /* Queue background tile render. Returns cached tile immediately if hit (caller must unref). */
 fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotation,

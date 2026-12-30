@@ -184,8 +184,8 @@ int main(int argc, char *argv[]) {
                 const double userMs = rusageToMs(ruEnd.ru_utime) - rusageToMs(st->ruStart.ru_utime);
                 const double sysMs  = rusageToMs(ruEnd.ru_stime) - rusageToMs(st->ruStart.ru_stime);
 
-                uint64_t usefulUs = 0, wastedUs = 0, skippedStale = 0;
-                pdf->getEfficiencyStats(&usefulUs, &wastedUs, &skippedStale);
+                fv_render_perf_counters pc{};
+                pdf->getPerfCounters(&pc);
                 int wMax = 0, wNav = 0, wCur = 0;
                 pdf->getWorkerCaps(&wMax, &wNav, &wCur);
                 fv_perf_stats ps{};
@@ -201,6 +201,13 @@ int main(int argc, char *argv[]) {
                 const double missingPct = std::max(0.0, 100.0 - st->minValidCovPct);
                 const qint64 postUpBytes = pdf->uploadBytesTotal() - st->postBaseUpBytesStart;
                 const qint64 postUpCount = pdf->uploadCountTotal() - st->postBaseUpCountStart;
+                const double totalCpuMs = userMs + sysMs;
+                const double avgCpuPct = wallMs > 0.0 ? (100.0 * totalCpuMs / wallMs) : 0.0;
+                const uint64_t totalJobs = pc.jobs_rendered + pc.jobs_stale_cached + pc.jobs_discarded;
+                const uint64_t reuseHits = pdf->cacheHitsTotal();
+                const double tileReusePct = (reuseHits + totalJobs) > 0
+                                                ? (100.0 * reuseHits / static_cast<double>(reuseHits + totalJobs))
+                                                : 0.0;
 
                 const double zP50 = percentile(st->zoomFrameMs, 0.50);
                 const double zP95 = percentile(st->zoomFrameMs, 0.95);
@@ -213,7 +220,7 @@ int main(int argc, char *argv[]) {
 
                 std::printf(
                     "{\n"
-                    "  \"benchmark_version\": \"3.0\",\n"
+                    "  \"benchmark_version\": \"3.1\",\n"
                     "  \"mode\": \"%s\",\n"
                     "  \"git_commit\": \"%s\",\n"
                     "  \"rpm_release\": \"%s\",\n"
@@ -262,9 +269,17 @@ int main(int argc, char *argv[]) {
                     "  \"gpu_budget_mb\": %d,\n"
                     "  \"gpu_tiles\": %llu,\n"
                     "  \"evictions\": %llu,\n"
-                    "  \"useful_render_ms\": %.1f,\n"
-                    "  \"wasted_render_ms\": %.1f,\n"
+                    "  \"useful_cpu_ms\": %.1f,\n"
+                    "  \"stale_cached_cpu_ms\": %.1f,\n"
+                    "  \"wasted_cpu_ms\": %.1f,\n"
+                    "  \"jobs_rendered\": %llu,\n"
+                    "  \"jobs_stale_cached\": %llu,\n"
+                    "  \"jobs_discarded\": %llu,\n"
                     "  \"skipped_stale_jobs\": %llu,\n"
+                    "  \"jobs_dedup_pending\": %llu,\n"
+                    "  \"jobs_dedup_inflight\": %llu,\n"
+                    "  \"tile_reuse_pct\": %.2f,\n"
+                    "  \"avg_cpu_util_pct_1core\": %.1f,\n"
                     "  \"total_wall_ms\": %.1f,\n"
                     "  \"total_cpu_user_ms\": %.1f,\n"
                     "  \"total_cpu_sys_ms\": %.1f,\n"
@@ -295,9 +310,17 @@ int main(int argc, char *argv[]) {
                     pdf->gpuBudgetMB(),
                     static_cast<unsigned long long>(pdf->gpuTileCount()),
                     static_cast<unsigned long long>(pdf->evictionsTotal()),
-                    usefulUs / 1000.0, wastedUs / 1000.0,
-                    static_cast<unsigned long long>(skippedStale),
-                    wallMs, userMs, sysMs, userMs + sysMs,
+                    pc.useful_cpu_us / 1000.0,
+                    pc.stale_cached_cpu_us / 1000.0,
+                    pc.wasted_cpu_us / 1000.0,
+                    static_cast<unsigned long long>(pc.jobs_rendered),
+                    static_cast<unsigned long long>(pc.jobs_stale_cached),
+                    static_cast<unsigned long long>(pc.jobs_discarded),
+                    static_cast<unsigned long long>(pc.jobs_skipped_stale),
+                    static_cast<unsigned long long>(pc.jobs_dedup_pending),
+                    static_cast<unsigned long long>(pc.jobs_dedup_inflight),
+                    tileReusePct, avgCpuPct,
+                    wallMs, userMs, sysMs, totalCpuMs,
                     ps.rss_bytes / (1024.0 * 1024.0),
                     (st->blankFrames == 0 && st->partialFrames == 0 && st->minValidCovPct >= 99.99) ? "true" : "false",
                     pdf->isCurrentViewSharp() ? "true" : "false");

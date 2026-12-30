@@ -295,6 +295,10 @@ void PdfViewItem::getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uin
     fv_render_get_efficiency_stats(m_doc, usefulUs, wastedUs, skippedStale);
 }
 
+void PdfViewItem::getPerfCounters(fv_render_perf_counters *out) const {
+    fv_render_get_perf_counters(m_doc, out);
+}
+
 void PdfViewItem::setNavMode(bool navigating) {
     if (m_doc) fv_render_set_nav_mode(m_doc, navigating);
 }
@@ -341,6 +345,9 @@ void PdfViewItem::setZoomAnchoredToPagePoint(int page, float newZoom, double ptX
     QElapsedTimer t;
     t.start();
     newZoom = std::clamp(newZoom, 0.05f, 32.0f);
+    m_zoomSettling = true;
+    m_zoomTimer.start();
+    fv_render_set_nav_mode(m_doc, true);
     m_zoom = newZoom;
     m_pyramidLevel = choosePyramidLevel(m_zoom, m_pyramidLevel);
     rebuildLayout();
@@ -1125,8 +1132,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     /* Separate content invalidation (m_layerRev) from camera generation (m_viewGen) */
     if (!suspended) {
         const uint64_t submitKey = hashSubmitState(firstP, lastP, pyrScaleQ, m_rotation, m_layerRev,
-                                                   static_cast<int>(m_scrollX / 128.0),
-                                                   static_cast<int>(m_scrollY / 128.0),
+                                                   static_cast<int>(m_scrollX / 256.0),
+                                                   static_cast<int>(m_scrollY / 256.0),
                                                    inMotion ? 1 : 0, 0);
         if (submitKey != m_lastSubmitKey) {
             m_viewGen = fv_render_begin_frame(m_doc);

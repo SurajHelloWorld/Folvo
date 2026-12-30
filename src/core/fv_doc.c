@@ -57,11 +57,10 @@ static int detect_worker_count(int requested) {
     }
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n <= 1) return 1;
-    /* Burst up to 6 workers on initial open/settle; active navigation throttles
-     * down via fv_render_set_nav_mode() to prevent MuPDF futex contention. */
-    long w = (n >= 10) ? 6 : (n >= 6 ? 4 : (n >= 4 ? 3 : n));
-    if (w < 1) w = 1;
-    if (w > 6) w = 6;
+    /* Measured sweep on dense CAD PDFs (1,2,3,4,6 workers):
+     * 2-3 workers minimize CPU/sys lock contention while saturating throughput;
+     * 6 workers regressed base_ready +73%, settle +55%, and cpu_sys 2.8x. */
+    long w = (n >= 6) ? 3 : ((n >= 2) ? 2 : 1);
     return (int)w;
 }
 

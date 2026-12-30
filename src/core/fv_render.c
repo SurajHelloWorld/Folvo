@@ -114,10 +114,14 @@ static fv_tile_buf *rasterize_bbox(fz_context *tctx, fz_display_list *dl, fz_mat
 
         out = fv_tile_buf_alloc(pix->w, pix->h);
         if (out) {
-            for (int y = 0; y < pix->h; y++) {
-                memcpy(out->rgba + (size_t)y * (size_t)out->stride,
-                       pix->samples + (size_t)y * (size_t)pix->stride,
-                       (size_t)pix->w * 4u);
+            if (out->stride == pix->stride) {
+                memcpy(out->rgba, pix->samples, (size_t)pix->h * (size_t)pix->stride);
+            } else {
+                for (int y = 0; y < pix->h; y++) {
+                    memcpy(out->rgba + (size_t)y * (size_t)out->stride,
+                           pix->samples + (size_t)y * (size_t)pix->stride,
+                           (size_t)pix->w * 4u);
+                }
             }
         }
     }
@@ -134,6 +138,12 @@ static fv_tile_buf *rasterize_bbox(fz_context *tctx, fz_display_list *dl, fz_mat
     return out;
 }
 
+static uint64_t thread_cpu_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
 static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_job *job) {
     int pcount = fv_page_count(doc);
     if (job->key.page < 0 || job->key.page >= pcount) return;
@@ -141,7 +151,10 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
     /* Skip obsolete page or layer revision */
     uint32_t cur_rev = atomic_load(&doc->page_revs[job->key.page]);
     uint64_t cur_lhash = atomic_load(&doc->layer_cfg_hash);
-    if (job->key.page_rev != cur_rev || job->key.layer_cfg_hash != cur_lhash) return;
+    if (job->key.page_rev != cur_rev || job->key.layer_cfg_hash != cur_lhash) {
+        atomic_fetch_add(&doc->skipped_stale_jobs, 1);
+        return;
+    }
 
     /* Skip if already cached (e.g. another worker finished it) */
     fv_tile_buf *existing = fv_tile_cache_get(&doc->tiles, &job->key);
@@ -151,6 +164,7 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
     }
 
     double t0 = fv_now_ms();
+    uint64_t cpu0 = thread_cpu_us();
     fz_rect box;
     fz_display_list *dl = fv_acquire_dlist(doc, tctx, job->key.page, job->key.page_rev,
                                            job->key.layer_cfg_hash, &box, NULL);
@@ -194,11 +208,14 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
 
     if (!tile) return;
 
-    /* Discard if page or layer config changed mid-render */
     uint64_t elapsed_us = (uint64_t)((fv_now_ms() - t0) * 1000.0);
+    uint64_t cpu_us = thread_cpu_us() - cpu0;
+
+    /* Discard ONLY if page or layer config changed mid-render (truly wasted work) */
     if (atomic_load(&doc->page_revs[job->key.page]) != job->key.page_rev ||
         atomic_load(&doc->layer_cfg_hash) != job->key.layer_cfg_hash) {
-        atomic_fetch_add(&doc->wasted_render_us, elapsed_us);
+        atomic_fetch_add(&doc->wasted_render_us, cpu_us);
+        atomic_fetch_add(&doc->jobs_discarded, 1);
         fv_tile_unref(tile);
         return;
     }
@@ -207,9 +224,12 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
     atomic_fetch_add(&doc->total_tile_us, elapsed_us);
     atomic_fetch_add(&doc->total_tiles_rendered, 1);
     if (job->is_preview || job->priority == 0 || job->view_gen + 2 >= atomic_load(&doc->active_gen)) {
-        atomic_fetch_add(&doc->useful_render_us, elapsed_us);
+        atomic_fetch_add(&doc->useful_render_us, cpu_us);
+        atomic_fetch_add(&doc->jobs_rendered, 1);
     } else {
-        atomic_fetch_add(&doc->wasted_render_us, elapsed_us);
+        /* Completed for an older camera gen, still cached and reusable as pyramid fallback */
+        atomic_fetch_add(&doc->stale_cached_cpu_us, cpu_us);
+        atomic_fetch_add(&doc->jobs_stale_cached, 1);
     }
 
     fv_tile_cache_put(&doc->tiles, &job->key, tile);
@@ -243,24 +263,33 @@ static bool rq_pop(fv_doc *doc, fv_render_job *out) {
 static void rq_push(fv_doc *doc, const fv_render_job *job) {
     fv_render_queue *q = &doc->rq;
     pthread_mutex_lock(&q->mu);
+    /* Deduplicate against IN-FLIGHT jobs so two workers never render the same tile */
+    for (int i = 0; i < 16; i++) {
+        if (q->active_valid[i] && fv_tile_key_eq(&q->active_keys[i], &job->key)) {
+            atomic_fetch_add(&doc->jobs_dedup_inflight, 1);
+            pthread_mutex_unlock(&q->mu);
+            return;
+        }
+    }
     /* Deduplicate identical pending jobs */
     for (int i = 0; i < q->count; i++) {
         if (fv_tile_key_eq(&q->items[i].key, &job->key)) {
             if (job->priority < q->items[i].priority) q->items[i].priority = job->priority;
             if (job->view_gen > q->items[i].view_gen) q->items[i].view_gen = job->view_gen;
+            atomic_fetch_add(&doc->jobs_dedup_pending, 1);
             pthread_mutex_unlock(&q->mu);
             return;
         }
     }
-    /* Cap queue depth so furious scrolling never explodes memory */
-    if (q->count >= 256) {
+    /* Cap queue depth at 64 so rapid scrolling stays bounded and responsive */
+    if (q->count >= 64) {
         int worst = 0;
         for (int i = 1; i < q->count; i++) {
             if (job_higher_prio(&q->items[worst], &q->items[i])) worst = i;
         }
         q->items[worst] = *job;
         q->items[worst].seq = ++q->next_seq;
-        pthread_cond_signal(&q->cv);
+        if (q->active_workers < q->worker_cap) pthread_cond_signal(&q->cv);
         pthread_mutex_unlock(&q->mu);
         return;
     }
@@ -277,7 +306,7 @@ static void rq_push(fv_doc *doc, const fv_render_job *job) {
     fv_render_job copy = *job;
     copy.seq = ++q->next_seq;
     q->items[q->count++] = copy;
-    pthread_cond_signal(&q->cv);
+    if (q->active_workers < q->worker_cap) pthread_cond_signal(&q->cv);
     pthread_mutex_unlock(&q->mu);
 }
 
@@ -289,7 +318,8 @@ typedef struct worker_arg {
 static void *render_worker_main(void *arg) {
     worker_arg *wa = (worker_arg *)arg;
     fv_doc *doc = wa->doc;
-    fz_context *tctx = doc->worker_ctxs[wa->idx];
+    int widx = wa->idx;
+    fz_context *tctx = doc->worker_ctxs[widx];
     free(wa);
 
     for (;;) {
@@ -307,6 +337,10 @@ static void *render_worker_main(void *arg) {
             continue;
         }
         doc->rq.active_workers++;
+        if (widx >= 0 && widx < 16) {
+            doc->rq.active_keys[widx] = job.key;
+            doc->rq.active_valid[widx] = true;
+        }
         pthread_mutex_unlock(&doc->rq.mu);
 
         /* Never skip permanent base previews (priority == 0 / is_preview) as stale. */
@@ -319,6 +353,9 @@ static void *render_worker_main(void *arg) {
         }
 
         pthread_mutex_lock(&doc->rq.mu);
+        if (widx >= 0 && widx < 16) {
+            doc->rq.active_valid[widx] = false;
+        }
         doc->rq.active_workers--;
         if (doc->rq.count > 0 && doc->rq.active_workers < doc->rq.worker_cap) {
             pthread_cond_signal(&doc->rq.cv);
@@ -336,9 +373,10 @@ void fv_render_pool_start(fv_doc *doc) {
     pthread_cond_init(&doc->rq.cv, NULL);
     pthread_cond_init(&doc->rq.idle_cv, NULL);
     doc->rq.shutdown = false;
+    memset(doc->rq.active_valid, 0, sizeof(doc->rq.active_valid));
 
     int wc = doc->worker_count;
-    int nav_cap = (wc >= 2) ? 2 : wc;
+    int nav_cap = 1;
     const char *env_nav = getenv("FOLVO_NAV_WORKERS");
     if (env_nav && *env_nav) {
         int en = atoi(env_nav);
@@ -395,6 +433,21 @@ void fv_render_get_efficiency_stats(const fv_doc *doc, uint64_t *out_useful_us,
     if (out_skipped_stale) *out_skipped_stale = atomic_load(&doc->skipped_stale_jobs);
 }
 
+void fv_render_get_perf_counters(const fv_doc *doc, fv_render_perf_counters *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!doc) return;
+    out->useful_cpu_us       = atomic_load(&doc->useful_render_us);
+    out->stale_cached_cpu_us = atomic_load(&doc->stale_cached_cpu_us);
+    out->wasted_cpu_us       = atomic_load(&doc->wasted_render_us);
+    out->jobs_rendered       = atomic_load(&doc->jobs_rendered);
+    out->jobs_stale_cached   = atomic_load(&doc->jobs_stale_cached);
+    out->jobs_discarded      = atomic_load(&doc->jobs_discarded);
+    out->jobs_skipped_stale  = atomic_load(&doc->skipped_stale_jobs);
+    out->jobs_dedup_pending  = atomic_load(&doc->jobs_dedup_pending);
+    out->jobs_dedup_inflight = atomic_load(&doc->jobs_dedup_inflight);
+}
+
 void fv_render_pool_stop(fv_doc *doc) {
     if (!doc->workers) return;
     pthread_mutex_lock(&doc->rq.mu);
@@ -422,7 +475,25 @@ void fv_render_pool_stop(fv_doc *doc) {
 /* ── Public Render API ─────────────────────────────────────────── */
 uint64_t fv_render_begin_frame(fv_doc *doc) {
     if (!doc) return 0;
-    return atomic_fetch_add(&doc->active_gen, 1) + 1;
+    uint64_t new_gen = atomic_fetch_add(&doc->active_gen, 1) + 1;
+    /* Eagerly prune obsolete non-preview pending jobs so queue stays lean */
+    if (doc->workers) {
+        fv_render_queue *q = &doc->rq;
+        pthread_mutex_lock(&q->mu);
+        int keep = 0;
+        for (int i = 0; i < q->count; i++) {
+            const fv_render_job *j = &q->items[i];
+            bool obsolete = (!j->is_preview && j->priority > 0 && j->priority < 20 && j->view_gen + 2 < new_gen);
+            if (obsolete) {
+                atomic_fetch_add(&doc->skipped_stale_jobs, 1);
+            } else {
+                q->items[keep++] = q->items[i];
+            }
+        }
+        q->count = keep;
+        pthread_mutex_unlock(&q->mu);
+    }
+    return new_gen;
 }
 
 fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotation,

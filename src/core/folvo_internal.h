@@ -121,6 +121,8 @@ typedef struct fv_render_queue {
     int active_workers;
     int worker_cap;
     int nav_worker_cap;
+    fv_tile_key active_keys[16];
+    bool active_valid[16];
     bool shutdown;
     uint64_t next_seq;
 } fv_render_queue;
@@ -243,8 +245,14 @@ struct fv_doc {
     pthread_t search_thread;
     bool search_running;
     _Atomic uint64_t useful_render_us;
+    _Atomic uint64_t stale_cached_cpu_us;
     _Atomic uint64_t wasted_render_us;
+    _Atomic uint64_t jobs_rendered;
+    _Atomic uint64_t jobs_stale_cached;
+    _Atomic uint64_t jobs_discarded;
     _Atomic uint64_t skipped_stale_jobs;
+    _Atomic uint64_t jobs_dedup_pending;
+    _Atomic uint64_t jobs_dedup_inflight;
     _Atomic uint64_t search_gen;
 
     /* Background trigram index */
