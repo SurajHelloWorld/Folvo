@@ -72,18 +72,26 @@ typedef struct app_state {
     /* Coalesced redraw from worker threads */
     _Atomic bool redraw_pending;
 
-    /* Retained sharp tiles across recent zoom levels (zero-copy refcounted reprojection) */
+    /* Retained sharp tiles across recent zoom levels with cached pre-swizzled Cairo surfaces */
     struct {
         fv_tile_buf *buf;
+        cairo_surface_t *surf;
+        uint8_t *bgrx;
+        bool surf_dark;
         int page;
         int rotation;
         float scale;
         int tile_x;
         int tile_y;
         uint64_t last_used;
-    } reproj[192];
+    } reproj[96];
     int reproj_count;
     uint64_t reproj_tick;
+
+    /* Zoom settle debounce (avoids pegging CPU on intermediate wheel notches) */
+    bool zoom_settling;
+    guint zoom_timer_id;
+    bool reproj_last_dark;
 
     /* Jump-back history */
     int hist_pages[MAX_HISTORY];
@@ -319,24 +327,19 @@ static void copy_text_to_clipboard(app_state *st, const char *text) {
     if (cb) gdk_clipboard_set_text(cb, text);
 }
 
-/* ── Cairo Tile Canvas Draw Function ───────────────────────────── */
-static void draw_tile_rgba(cairo_t *cr, fv_tile_buf *tile, double dx, double dy,
-                           double draw_w, double draw_h, bool dark_mode) {
+static cairo_surface_t *make_bgrx_surface(fv_tile_buf *tile, bool dark_mode, uint8_t **out_buf) {
     int tw = fv_tile_width(tile);
     int th = fv_tile_height(tile);
     int stride = fv_tile_stride(tile);
     const uint8_t *src = fv_tile_pixels(tile);
-    if (tw <= 0 || th <= 0 || !src) return;
+    if (tw <= 0 || th <= 0 || !src) return NULL;
 
-    /* Convert RGBA -> Cairo BGRA (ARGB32 little-endian) and apply instant dark-mode LUT if active. */
     size_t nbytes = (size_t)stride * (size_t)th;
     uint8_t *buf = (uint8_t *)malloc(nbytes);
-    if (!buf) return;
+    if (!buf) return NULL;
     memcpy(buf, src, nbytes);
-    if (dark_mode) {
-        fv_invert_rgba_buf(buf, tw, th, stride);
-    }
-    /* Swizzle R/B in place for Cairo ARGB32 (little-endian BGRX) */
+    if (dark_mode) fv_invert_rgba_buf(buf, tw, th, stride);
+    /* Swizzle R/B once into Cairo RGB24 (little-endian BGRX) */
     for (int y = 0; y < th; y++) {
         uint8_t *p = buf + (size_t)y * (size_t)stride;
         for (int x = 0; x < tw; x++) {
@@ -349,6 +352,13 @@ static void draw_tile_rgba(cairo_t *cr, fv_tile_buf *tile, double dx, double dy,
     }
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
         buf, CAIRO_FORMAT_RGB24, tw, th, stride);
+    *out_buf = buf;
+    return surf;
+}
+
+static void draw_cached_surface(cairo_t *cr, cairo_surface_t *surf, int tw, int th,
+                                double dx, double dy, double draw_w, double draw_h, bool fast_filter) {
+    if (!surf || tw <= 0 || th <= 0) return;
     cairo_save(cr);
     cairo_translate(cr, dx, dy);
     bool scaled = (fabs(draw_w - tw) > 0.5 || fabs(draw_h - th) > 0.5);
@@ -357,102 +367,131 @@ static void draw_tile_rgba(cairo_t *cr, fv_tile_buf *tile, double dx, double dy,
     }
     cairo_set_source_surface(cr, surf, 0, 0);
     if (scaled) {
-        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+        cairo_pattern_set_filter(cairo_get_source(cr), fast_filter ? CAIRO_FILTER_FAST : CAIRO_FILTER_BILINEAR);
     }
     cairo_paint(cr);
     cairo_restore(cr);
+}
+
+static void draw_tile_rgba(cairo_t *cr, fv_tile_buf *tile, double dx, double dy,
+                           double draw_w, double draw_h, bool dark_mode) {
+    uint8_t *buf = NULL;
+    cairo_surface_t *surf = make_bgrx_surface(tile, dark_mode, &buf);
+    if (!surf) return;
+    draw_cached_surface(cr, surf, fv_tile_width(tile), fv_tile_height(tile),
+                        dx, dy, draw_w, draw_h, false);
     cairo_surface_destroy(surf);
     free(buf);
 }
 
-static void reproj_store(app_state *st, int page, int rotation, float scale,
-                         int tile_x, int tile_y, fv_tile_buf *buf) {
-    if (!buf) return;
-    uint64_t tick = ++st->reproj_tick;
-    int scale_q = (int)lroundf(scale * 1000.0f);
+static void reproj_free_slot(app_state *st, int slot) {
+    if (st->reproj[slot].surf) { cairo_surface_destroy(st->reproj[slot].surf); st->reproj[slot].surf = NULL; }
+    if (st->reproj[slot].bgrx) { free(st->reproj[slot].bgrx); st->reproj[slot].bgrx = NULL; }
+    if (st->reproj[slot].buf)  { fv_tile_unref(st->reproj[slot].buf); st->reproj[slot].buf = NULL; }
+}
+
+static int reproj_find(app_state *st, int page, int rotation, int scale_q, int tx, int ty) {
     for (int i = 0; i < st->reproj_count; i++) {
         if (st->reproj[i].page == page &&
             st->reproj[i].rotation == rotation &&
             (int)lroundf(st->reproj[i].scale * 1000.0f) == scale_q &&
-            st->reproj[i].tile_x == tile_x &&
-            st->reproj[i].tile_y == tile_y) {
-            st->reproj[i].last_used = tick;
-            return;
+            st->reproj[i].tile_x == tx &&
+            st->reproj[i].tile_y == ty) {
+            return i;
         }
     }
+    return -1;
+}
+
+static cairo_surface_t *reproj_ensure_surface(app_state *st, int slot) {
+    if (st->reproj[slot].surf && st->reproj[slot].surf_dark == st->dark_mode) {
+        return st->reproj[slot].surf;
+    }
+    if (st->reproj[slot].surf) { cairo_surface_destroy(st->reproj[slot].surf); st->reproj[slot].surf = NULL; }
+    if (st->reproj[slot].bgrx) { free(st->reproj[slot].bgrx); st->reproj[slot].bgrx = NULL; }
+    st->reproj[slot].surf = make_bgrx_surface(st->reproj[slot].buf, st->dark_mode, &st->reproj[slot].bgrx);
+    st->reproj[slot].surf_dark = st->dark_mode;
+    return st->reproj[slot].surf;
+}
+
+static int reproj_store(app_state *st, int page, int rotation, float scale,
+                        int tile_x, int tile_y, fv_tile_buf *buf) {
+    if (!buf) return -1;
+    uint64_t tick = ++st->reproj_tick;
+    int scale_q = (int)lroundf(scale * 1000.0f);
+    int found = reproj_find(st, page, rotation, scale_q, tile_x, tile_y);
+    if (found >= 0) {
+        st->reproj[found].last_used = tick;
+        fv_tile_unref(buf);
+        return found;
+    }
     int slot = -1;
-    if (st->reproj_count < 192) {
+    if (st->reproj_count < 96) {
         slot = st->reproj_count++;
     } else {
-        /* Evict least recently used retained tile */
         uint64_t oldest = UINT64_MAX;
-        for (int i = 0; i < 192; i++) {
+        for (int i = 0; i < 96; i++) {
             if (st->reproj[i].last_used < oldest) {
                 oldest = st->reproj[i].last_used;
                 slot = i;
             }
         }
-        fv_tile_unref(st->reproj[slot].buf);
+        reproj_free_slot(st, slot);
     }
     st->reproj[slot].buf = buf;
+    st->reproj[slot].surf = NULL;
+    st->reproj[slot].bgrx = NULL;
+    st->reproj[slot].surf_dark = st->dark_mode;
     st->reproj[slot].page = page;
     st->reproj[slot].rotation = rotation;
     st->reproj[slot].scale = scale;
     st->reproj[slot].tile_x = tile_x;
     st->reproj[slot].tile_y = tile_y;
     st->reproj[slot].last_used = tick;
-    /* Keep an extra ref by grabbing from cache? Caller must unref its own ref only if we ref'd.
-     * To avoid touching fv_tile_buf_ref (internal), we copy-free retain by taking caller ownership
-     * only when storing — handled cleanly by draw loop below! */
+    return slot;
 }
 
 static void reproj_clear(app_state *st) {
-    for (int i = 0; i < st->reproj_count; i++) {
-        fv_tile_unref(st->reproj[i].buf);
-        st->reproj[i].buf = NULL;
-    }
+    for (int i = 0; i < st->reproj_count; i++) reproj_free_slot(st, i);
     st->reproj_count = 0;
 }
 
+/* Draw ONLY the single closest retained scale (zero 8x overdraw!), using cached pre-swizzled surfaces! */
 static void draw_reprojected_tiles(app_state *st, cairo_t *cr, int page,
                                    double px, double py, double view_w, double view_h) {
     int ts = st->tile_size;
     float target_s = st->zoom;
-    /* Pick retained tiles for this page+rotation sorted from farthest scale to closest scale,
-     * so the sharpest/closest previous-zoom tiles paint last on top! */
-    int idxs[192];
-    int n = 0;
+    float best_scale = -1.0f;
+    float best_dist = 1e9f;
+
     for (int i = 0; i < st->reproj_count; i++) {
         if (st->reproj[i].page != page || st->reproj[i].rotation != st->rotation) continue;
         if (!st->reproj[i].buf) continue;
-        /* Skip exact current zoom — those are painted directly right after */
         if (fabsf(st->reproj[i].scale - target_s) < 0.001f) continue;
-        idxs[n++] = i;
-    }
-    /* Small insertion sort: coarsest/farthest first, closest (and higher-res!) last */
-    for (int i = 1; i < n; i++) {
-        int key = idxs[i];
-        float dk = fabsf(logf(st->reproj[key].scale / target_s));
-        int j = i - 1;
-        while (j >= 0) {
-            float dj = fabsf(logf(st->reproj[idxs[j]].scale / target_s));
-            if (dj >= dk) break;
-            idxs[j + 1] = idxs[j];
-            j--;
+        float d = fabsf(logf(st->reproj[i].scale / target_s));
+        /* Slightly prefer higher-res source when distances tie */
+        if (st->reproj[i].scale > target_s) d *= 0.85f;
+        if (d < best_dist) {
+            best_dist = d;
+            best_scale = st->reproj[i].scale;
         }
-        idxs[j + 1] = key;
     }
-    for (int k = 0; k < n; k++) {
-        int idx = idxs[k];
-        float s = st->reproj[idx].scale;
-        float ratio = target_s / s;
-        double dx = px + (double)(st->reproj[idx].tile_x * ts) * ratio;
-        double dy = py + (double)(st->reproj[idx].tile_y * ts) * ratio;
-        double dw = (double)fv_tile_width(st->reproj[idx].buf) * ratio;
-        double dh = (double)fv_tile_height(st->reproj[idx].buf) * ratio;
-        /* Viewport cull reprojected tile */
+    if (best_scale <= 0.0f) return;
+
+    int best_q = (int)lroundf(best_scale * 1000.0f);
+    float ratio = target_s / best_scale;
+    for (int i = 0; i < st->reproj_count; i++) {
+        if (st->reproj[i].page != page || st->reproj[i].rotation != st->rotation) continue;
+        if ((int)lroundf(st->reproj[i].scale * 1000.0f) != best_q) continue;
+        if (!st->reproj[i].buf) continue;
+        double dx = px + (double)(st->reproj[i].tile_x * ts) * ratio;
+        double dy = py + (double)(st->reproj[i].tile_y * ts) * ratio;
+        double dw = (double)fv_tile_width(st->reproj[i].buf) * ratio;
+        double dh = (double)fv_tile_height(st->reproj[i].buf) * ratio;
         if (dx + dw < 0.0 || dy + dh < 0.0 || dx > view_w || dy > view_h) continue;
-        draw_tile_rgba(cr, st->reproj[idx].buf, dx, dy, dw, dh, st->dark_mode);
+        cairo_surface_t *surf = reproj_ensure_surface(st, i);
+        draw_cached_surface(cr, surf, fv_tile_width(st->reproj[i].buf),
+                            fv_tile_height(st->reproj[i].buf), dx, dy, dw, dh, st->zoom_settling);
     }
 }
 
@@ -476,7 +515,6 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
     if (first_p < 0) first_p = 0;
     if (last_p >= st->layout_count) last_p = st->layout_count - 1;
 
-    /* Track current page by viewport center */
     int center_p = find_page_at_y(st, vy0 + vh * 0.4);
     if (center_p >= 0 && center_p != st->current_page) {
         st->current_page = center_p;
@@ -484,7 +522,8 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         refresh_annots(st);
     }
 
-    uint64_t gen = fv_render_begin_frame(st->doc);
+    /* Only bump active generation when NOT mid-wheel-zoom burst */
+    uint64_t gen = st->zoom_settling ? st->view_gen : fv_render_begin_frame(st->doc);
     st->view_gen = gen;
     int ts = st->tile_size;
 
@@ -495,7 +534,6 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         double pw = st->page_w[p];
         double ph = st->page_h[p];
 
-        /* Subtle drop shadow + page sheet */
         cairo_set_source_rgba(cr, 0, 0, 0, 0.28);
         cairo_rectangle(cr, px + 3, py + 4, pw, ph);
         cairo_fill(cr);
@@ -505,7 +543,6 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         cairo_rectangle(cr, px, py, pw, ph);
         cairo_fill(cr);
 
-        /* Progressive layer 1: low-res preview if any high-res tile is missing */
         int tx_n = (int)ceil(pw / (double)ts);
         int ty_n = (int)ceil(ph / (double)ts);
         int vty0 = (int)floor((vy0 - py_doc) / (double)ts);
@@ -522,13 +559,24 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         bool any_missing = false;
         int center_tx = (vtx0 + vtx1) / 2;
         int center_ty = (vty0 + vty1) / 2;
+        int sq = (int)lroundf(st->zoom * 1000.0f);
+
+        /* Fast path during active wheel zooming: draw single best cached Cairo surface layer ONLY! */
+        if (st->zoom_settling) {
+            cairo_save(cr);
+            cairo_rectangle(cr, px, py, pw, ph);
+            cairo_clip(cr);
+            draw_reprojected_tiles(st, cr, p, px, py, (double)width, (double)height);
+            cairo_restore(cr);
+            continue;
+        }
+
         fv_tile_buf **cached = (vis_cols > 0 && vis_rows > 0)
             ? (fv_tile_buf **)calloc((size_t)(vis_cols * vis_rows), sizeof(*cached))
             : NULL;
         if (cached) {
             for (int ty = vty0; ty <= vty1; ty++) {
                 for (int tx = vtx0; tx <= vtx1; tx++) {
-                    /* Prioritize tiles closest to viewport center! */
                     int prio = 2 + abs(tx - center_tx) + abs(ty - center_ty);
                     fv_tile_buf *t = fv_tile_get_or_queue(st->doc, p, st->zoom, st->rotation,
                                                           tx, ty, prio, gen);
@@ -539,51 +587,51 @@ static void on_canvas_draw(GtkDrawingArea *area, cairo_t *cr, int width, int hei
         }
 
         if (any_missing) {
-            /* Layer 1A: Crisp 1024px full-page preview as base safety net */
-            int prev_w = pw > 520.0 ? 1024 : 512;
-            fv_tile_buf *prev = fv_preview_get_or_queue(st->doc, p, prev_w, st->rotation, gen);
-            if (prev) {
-                draw_tile_rgba(cr, prev, px, py, pw, ph, st->dark_mode);
-                fv_tile_unref(prev);
+            /* Base safety net preview only if we have no retained tiles for this page */
+            bool has_reproj = false;
+            for (int ri = 0; ri < st->reproj_count; ri++) {
+                if (st->reproj[ri].page == p && st->reproj[ri].rotation == st->rotation) {
+                    has_reproj = true;
+                    break;
+                }
             }
-            /* Layer 1B: Reproject retained high-res tiles from previous zoom levels!
-             * Eliminates blur/pixelation while zooming in, zooming out, or panning! */
-            cairo_save(cr);
-            cairo_rectangle(cr, px, py, pw, ph);
-            cairo_clip(cr);
-            draw_reprojected_tiles(st, cr, p, px, py, (double)width, (double)height);
-            cairo_restore(cr);
+            if (!has_reproj) {
+                int prev_w = pw > 520.0 ? 1024 : 512;
+                fv_tile_buf *prev = fv_preview_get_or_queue(st->doc, p, prev_w, st->rotation, gen);
+                if (prev) {
+                    draw_tile_rgba(cr, prev, px, py, pw, ph, st->dark_mode);
+                    fv_tile_unref(prev);
+                }
+            } else {
+                cairo_save(cr);
+                cairo_rectangle(cr, px, py, pw, ph);
+                cairo_clip(cr);
+                draw_reprojected_tiles(st, cr, p, px, py, (double)width, (double)height);
+                cairo_restore(cr);
+            }
         }
 
-        /* Progressive layer 2: crisp exact 1:1 high-res visible tiles */
+        /* Paint exact 1:1 tiles using cached pre-swizzled Cairo surfaces (zero per-frame copy!) */
         if (cached) {
             for (int ty = vty0; ty <= vty1; ty++) {
                 for (int tx = vtx0; tx <= vtx1; tx++) {
                     fv_tile_buf *t = cached[(ty - vty0) * vis_cols + (tx - vtx0)];
                     if (t) {
-                        draw_tile_rgba(cr, t, px + tx * ts, py + ty * ts,
-                                       (double)fv_tile_width(t), (double)fv_tile_height(t), st->dark_mode);
-                        /* Retain sharp tile for future zoom/pan reprojection without copying pixels */
-                        bool already = false;
-                        int sq = (int)lroundf(st->zoom * 1000.0f);
-                        for (int ri = 0; ri < st->reproj_count; ri++) {
-                            if (st->reproj[ri].page == p &&
-                                st->reproj[ri].rotation == st->rotation &&
-                                (int)lroundf(st->reproj[ri].scale * 1000.0f) == sq &&
-                                st->reproj[ri].tile_x == tx &&
-                                st->reproj[ri].tile_y == ty) {
-                                st->reproj[ri].last_used = ++st->reproj_tick;
-                                already = true;
-                                break;
-                            }
+                        int slot = reproj_store(st, p, st->rotation, st->zoom, tx, ty, t);
+                        if (slot >= 0) {
+                            cairo_surface_t *surf = reproj_ensure_surface(st, slot);
+                            draw_cached_surface(cr, surf, fv_tile_width(st->reproj[slot].buf),
+                                                fv_tile_height(st->reproj[slot].buf),
+                                                px + tx * ts, py + ty * ts,
+                                                (double)fv_tile_width(st->reproj[slot].buf),
+                                                (double)fv_tile_height(st->reproj[slot].buf), false);
                         }
-                        if (!already) reproj_store(st, p, st->rotation, st->zoom, tx, ty, t);
-                        else fv_tile_unref(t);
                     }
                 }
             }
             free(cached);
         }
+        (void)sq;
 
         /* Search match highlights */
         for (int i = 0; i < st->search_count; i++) {
@@ -1496,6 +1544,16 @@ static void on_pointer_motion(GtkEventControllerMotion *ctrl, double x, double y
     st->has_mouse = true;
 }
 
+static gboolean on_zoom_settled(gpointer ud) {
+    app_state *st = (app_state *)ud;
+    st->zoom_timer_id = 0;
+    st->zoom_settling = false;
+    if (st->canvas && GTK_IS_WIDGET(st->canvas)) {
+        gtk_widget_queue_draw(st->canvas);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static gboolean on_wheel_scroll(GtkEventControllerScroll *ctrl, double dx, double dy, gpointer ud) {
     app_state *st = (app_state *)ud;
     GdkModifierType state = gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(ctrl));
@@ -1507,6 +1565,11 @@ static gboolean on_wheel_scroll(GtkEventControllerScroll *ctrl, double dx, doubl
         float factor = (float)pow(1.12, -dy);
         if (factor < 0.7f) factor = 0.7f;
         if (factor > 1.4f) factor = 1.4f;
+        /* Smooth zero-CPU-spike zoom: only reproject cached surfaces while scrolling,
+         * then queue crisp 1:1 tiles ONCE 110ms after the wheel stops! */
+        st->zoom_settling = true;
+        if (st->zoom_timer_id) g_source_remove(st->zoom_timer_id);
+        st->zoom_timer_id = g_timeout_add(110, on_zoom_settled, st);
         set_zoom_at(st, st->zoom * factor, ax, ay);
         return TRUE;
     }
@@ -1522,6 +1585,11 @@ static gboolean on_wheel_scroll(GtkEventControllerScroll *ctrl, double dx, doubl
 static gboolean on_window_close(GtkWindow *w, gpointer ud) {
     (void)w;
     app_state *st = (app_state *)ud;
+    if (st->zoom_timer_id) {
+        g_source_remove(st->zoom_timer_id);
+        st->zoom_timer_id = 0;
+    }
+    st->zoom_settling = false;
     reproj_clear(st);
     if (st->doc) {
         fv_state_save(st->current_path, st->current_page, st->zoom, st->rotation, st->dark_mode);
