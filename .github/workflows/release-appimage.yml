@@ -1,0 +1,61 @@
+name: Build & Publish AppImage
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config curl file patchelf squashfs-tools libfuse2t64 \
+            libmupdf-dev mupdf-tools libgtk-4-dev libtesseract-dev tesseract-ocr-eng \
+            libjbig2dec0-dev libmujs-dev libgumbo-dev libopenjp2-7-dev libjpeg-dev \
+            libharfbuzz-dev zlib1g-dev libleptonica-dev libglib2.0-bin
+
+      - name: Build Folvo-x86_64.AppImage
+        run: |
+          chmod +x scripts/build_appimage.sh
+          ./scripts/build_appimage.sh
+          ls -lh dist/Folvo-x86_64.AppImage
+
+      - name: Upload AppImage as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Folvo-x86_64-AppImage
+          path: dist/Folvo-x86_64.AppImage
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Folvo {0}', github.ref_name) || 'Folvo (Latest Linux x86_64 AppImage)' }}
+          body: |
+            Automated build of **Folvo** powered by **Folvo Core (`libfolvo`)**.
+
+            ### How to run
+            ```bash
+            chmod +x Folvo-x86_64.AppImage
+            ./Folvo-x86_64.AppImage your-file.pdf
+
+            # Without FUSE:
+            ./Folvo-x86_64.AppImage --appimage-extract-and-run your-file.pdf
+
+            # CLI mode:
+            ./Folvo-x86_64.AppImage --cli info your-file.pdf
+            ./Folvo-x86_64.AppImage --cli ocr scanned.pdf --page 1
+            ```
+          files: dist/Folvo-x86_64.AppImage
+          make_latest: "true"
