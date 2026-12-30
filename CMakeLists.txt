@@ -112,6 +112,24 @@ if(FOLVO_BUILD_QT)
             CXX_STANDARD 17
             CXX_STANDARD_REQUIRED ON
         )
+        execute_process(
+            COMMAND git rev-parse --short HEAD
+            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            OUTPUT_VARIABLE FOLVO_GIT_COMMIT
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(NOT FOLVO_GIT_COMMIT)
+            set(FOLVO_GIT_COMMIT "unknown")
+        endif()
+        set(FOLVO_RPM_RELEASE "2")
+        string(TIMESTAMP FOLVO_BUILD_TIME "%Y%m%d%H%M%S" UTC)
+        set(FOLVO_BUILD_ID "folvo-0.1.0-${FOLVO_RPM_RELEASE}-${FOLVO_GIT_COMMIT}-${FOLVO_BUILD_TIME}")
+        target_compile_definitions(folvo-qt PRIVATE
+            FOLVO_GIT_COMMIT="${FOLVO_GIT_COMMIT}"
+            FOLVO_BUILD_ID="${FOLVO_BUILD_ID}"
+            FOLVO_RPM_RELEASE="${FOLVO_RPM_RELEASE}"
+        )
         target_compile_options(folvo-qt PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
         target_link_libraries(folvo-qt PRIVATE
             folvo_core

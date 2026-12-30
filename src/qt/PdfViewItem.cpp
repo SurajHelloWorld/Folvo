@@ -7,6 +7,8 @@
 #include <QHoverEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QSGSimpleRectNode>
@@ -216,6 +218,32 @@ void PdfViewItem::getDocStats(fv_perf_stats *out) const {
     if (!out) return;
     std::memset(out, 0, sizeof(*out));
     if (m_doc) fv_get_perf_stats(m_doc, out);
+}
+
+void PdfViewItem::getWorkerCaps(int *outMax, int *outNav, int *outCur) const {
+    fv_render_get_worker_caps(m_doc, outMax, outNav, outCur);
+}
+
+void PdfViewItem::setNavMode(bool navigating) {
+    if (m_doc) fv_render_set_nav_mode(m_doc, navigating);
+}
+
+void PdfViewItem::getScrollBounds(double *outMaxX, double *outMaxY) const {
+    const double vw = width() > 10 ? width() : 900.0;
+    const double vh = height() > 10 ? height() : 680.0;
+    const double contentW = std::max(vw, m_maxW + kPagePad * 2.0);
+    if (outMaxX) *outMaxX = std::max(0.0, contentW - vw);
+    if (outMaxY) *outMaxY = std::max(0.0, m_totalH - vh);
+}
+
+void PdfViewItem::scrollToAbs(double x, double y) {
+    QElapsedTimer t;
+    t.start();
+    m_scrollX = x;
+    m_scrollY = y;
+    clampScroll();
+    m_lastCameraMs.store(t.nsecsElapsed() / 1e6);
+    update();
 }
 
 QString PdfViewItem::backendNameFromWindow(QQuickWindow *win) {
@@ -530,19 +558,28 @@ void PdfViewItem::setZoomAt(float newZoom, double anchorX, double anchorY) {
 }
 
 void PdfViewItem::setZoomImmediate(float newZoom, double anchorX, double anchorY) {
+    QElapsedTimer t;
+    t.start();
     m_zoomSettling = false;
     m_zoomTimer.stop();
+    if (m_doc) fv_render_set_nav_mode(m_doc, false);
     setZoomAt(newZoom, anchorX, anchorY);
+    m_lastCameraMs.store(t.nsecsElapsed() / 1e6);
 }
 
 void PdfViewItem::zoomByAt(double factor, double anchorX, double anchorY) {
+    QElapsedTimer t;
+    t.start();
     m_zoomSettling = true;
     m_zoomTimer.start();
+    if (m_doc) fv_render_set_nav_mode(m_doc, true);
     setZoomAt(static_cast<float>(m_zoom * factor), anchorX, anchorY);
+    m_lastCameraMs.store(t.nsecsElapsed() / 1e6);
 }
 
 void PdfViewItem::onZoomSettled() {
     m_zoomSettling = false;
+    if (m_doc) fv_render_set_nav_mode(m_doc, false);
     update();
 }
 
@@ -943,6 +980,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     bool allVisibleSharp = true;
     double visiblePageArea = 0.0;
     double texturedArea = 0.0;
+    double exactCoveredArea = 0.0;
 
     for (int p = firstP; p <= lastP; ++p) {
         visiblePages.push_back(p);
@@ -1085,7 +1123,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     const double ix1 = std::min(vx1Pt, dxPt + dwPt);
                     const double iy0 = std::max(vy0Pt, dyPt);
                     const double iy1 = std::min(vy1Pt, dyPt + dhPt);
-                    if (ix1 > ix0 && iy1 > iy0) texturedArea += (ix1 - ix0) * (iy1 - iy0);
+                    if (ix1 > ix0 && iy1 > iy0) {
+                        const double a = (ix1 - ix0) * (iy1 - iy0);
+                        texturedArea += a;
+                        exactCoveredArea += a;
+                    }
                 } else {
                     anyMissing = true;
                     allVisibleSharp = false;
@@ -1260,7 +1302,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
     evictGpuPoolIfNeeded(budgetBytes);
 
     m_currentViewSharp.store(allVisibleSharp);
+    m_hasAnyVisibleContent.store(texturedArea > 1.0);
     m_lastOverdrawRatio.store(visiblePageArea > 1.0 ? (texturedArea / visiblePageArea) : 0.0);
+    m_lastSharpCoveragePct.store(visiblePageArea > 1.0
+                                     ? std::min(100.0, 100.0 * exactCoveredArea / visiblePageArea)
+                                     : 0.0);
     m_frameCount.fetch_add(1);
     m_lastFrameMs.store(frameTimer.nsecsElapsed() / 1e6);
 

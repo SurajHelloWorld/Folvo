@@ -57,12 +57,11 @@ static int detect_worker_count(int requested) {
     }
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     if (n <= 1) return 1;
-    /* MuPDF's cloned contexts share global store/cache/alloc locks, so >4 workers
-     * causes heavy kernel futex contention (high cpu_sys_ms) on dense CAD PDFs. */
-    long w = n / 2;
-    if (w < 2) w = 2;
-    if (w > 4) w = 4;
-    if (w > n) w = n;
+    /* Burst up to 6 workers on initial open/settle; active navigation throttles
+     * down via fv_render_set_nav_mode() to prevent MuPDF futex contention. */
+    long w = (n >= 10) ? 6 : (n >= 6 ? 4 : (n >= 4 ? 3 : n));
+    if (w < 1) w = 1;
+    if (w > 6) w = 6;
     return (int)w;
 }
 

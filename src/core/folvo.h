@@ -208,6 +208,8 @@ void           fv_tile_unref(fv_tile_buf *t);
 
 /* Bump view generation so stale queued tiles are skipped immediately. */
 uint64_t fv_render_begin_frame(fv_doc *doc);
+void     fv_render_set_nav_mode(fv_doc *doc, bool navigating);
+void     fv_render_get_worker_caps(const fv_doc *doc, int *out_max, int *out_nav, int *out_cur);
 
 /* Queue background tile render. Returns cached tile immediately if hit (caller must unref). */
 fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotation,

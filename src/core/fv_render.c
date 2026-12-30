@@ -289,7 +289,7 @@ static void *render_worker_main(void *arg) {
     for (;;) {
         fv_render_job job;
         pthread_mutex_lock(&doc->rq.mu);
-        while (doc->rq.count == 0 && !doc->rq.shutdown) {
+        while ((doc->rq.count == 0 || doc->rq.active_workers >= doc->rq.worker_cap) && !doc->rq.shutdown) {
             pthread_cond_wait(&doc->rq.cv, &doc->rq.mu);
         }
         if (doc->rq.shutdown && doc->rq.count == 0) {
@@ -312,6 +312,9 @@ static void *render_worker_main(void *arg) {
 
         pthread_mutex_lock(&doc->rq.mu);
         doc->rq.active_workers--;
+        if (doc->rq.count > 0 && doc->rq.active_workers < doc->rq.worker_cap) {
+            pthread_cond_signal(&doc->rq.cv);
+        }
         if (doc->rq.count == 0 && doc->rq.active_workers == 0) {
             pthread_cond_broadcast(&doc->rq.idle_cv);
         }
@@ -327,6 +330,15 @@ void fv_render_pool_start(fv_doc *doc) {
     doc->rq.shutdown = false;
 
     int wc = doc->worker_count;
+    int nav_cap = (wc >= 2) ? 2 : wc;
+    const char *env_nav = getenv("FOLVO_NAV_WORKERS");
+    if (env_nav && *env_nav) {
+        int en = atoi(env_nav);
+        if (en >= 1 && en <= wc) nav_cap = en;
+    }
+    doc->rq.nav_worker_cap = nav_cap;
+    doc->rq.worker_cap = wc;
+
     doc->workers = (pthread_t *)calloc((size_t)wc, sizeof(pthread_t));
     doc->worker_ctxs = (fz_context **)calloc((size_t)wc, sizeof(fz_context *));
     for (int i = 0; i < wc; i++) {
@@ -336,6 +348,30 @@ void fv_render_pool_start(fv_doc *doc) {
         wa->idx = i;
         pthread_create(&doc->workers[i], NULL, render_worker_main, wa);
     }
+}
+
+void fv_render_set_nav_mode(fv_doc *doc, bool navigating) {
+    if (!doc || !doc->workers) return;
+    pthread_mutex_lock(&doc->rq.mu);
+    int target = navigating ? doc->rq.nav_worker_cap : doc->worker_count;
+    if (target < 1) target = 1;
+    if (target != doc->rq.worker_cap) {
+        doc->rq.worker_cap = target;
+        if (!navigating) pthread_cond_broadcast(&doc->rq.cv);
+    }
+    pthread_mutex_unlock(&doc->rq.mu);
+}
+
+void fv_render_get_worker_caps(const fv_doc *doc, int *out_max, int *out_nav, int *out_cur) {
+    if (!doc) {
+        if (out_max) *out_max = 0;
+        if (out_nav) *out_nav = 0;
+        if (out_cur) *out_cur = 0;
+        return;
+    }
+    if (out_max) *out_max = doc->worker_count;
+    if (out_nav) *out_nav = doc->rq.nav_worker_cap;
+    if (out_cur) *out_cur = doc->rq.worker_cap;
 }
 
 void fv_render_pool_stop(fv_doc *doc) {

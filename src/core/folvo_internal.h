@@ -119,6 +119,8 @@ typedef struct fv_render_queue {
     int count;
     int capacity;
     int active_workers;
+    int worker_cap;
+    int nav_worker_cap;
     bool shutdown;
     uint64_t next_seq;
 } fv_render_queue;

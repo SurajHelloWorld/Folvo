@@ -100,6 +100,10 @@ public:
 
     /* Benchmark / telemetry helpers (also usable from C++ harness) */
     bool isCurrentViewSharp() const { return m_currentViewSharp.load(); }
+    bool isAnyContentVisible() const { return m_hasAnyVisibleContent.load(); }
+    double sharpCoveragePct() const { return m_lastSharpCoveragePct.load(); }
+    double lastCameraMs() const { return m_lastCameraMs.load(); }
+    int tileSize() const { return m_tileSize; }
     int pendingQueueDepth() const;
     double lastFrameMs() const { return m_lastFrameMs.load(); }
     double lastOverdrawRatio() const { return m_lastOverdrawRatio.load(); }
@@ -107,6 +111,11 @@ public:
     uint64_t gpuTileCount() const { return m_gpuTileCount.load(); }
     uint64_t frameCount() const { return m_frameCount.load(); }
     uint64_t cacheHitsTotal() const { return m_gpuHitsTotal.load(); }
+    QString gpuDevice() const { return m_gpuDevice; }
+    void getWorkerCaps(int *outMax, int *outNav, int *outCur) const;
+    void setNavMode(bool navigating);
+    void getScrollBounds(double *outMaxX, double *outMaxY) const;
+    void scrollToAbs(double x, double y);
     void resetUploadCounters();
     void forceZoomSettleNow();
     void setZoomImmediate(float newZoom, double anchorX, double anchorY);
@@ -251,8 +260,12 @@ private:
     std::atomic<uint64_t> m_frameCount{0};
     std::atomic<double> m_lastFrameMs{0.0};
     std::atomic<double> m_lastOverdrawRatio{0.0};
+    std::atomic<double> m_lastSharpCoveragePct{0.0};
+    std::atomic<double> m_lastCameraMs{0.0};
     std::atomic<bool> m_currentViewSharp{false};
+    std::atomic<bool> m_hasAnyVisibleContent{false};
     QString m_activeBackend = QStringLiteral("auto");
+    QString m_gpuDevice = QStringLiteral("unknown");
 
     uint64_t m_viewGen = 0;
     uint64_t m_lastSubmitKey = 0;
