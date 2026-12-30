@@ -232,6 +232,12 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
         atomic_fetch_add(&doc->jobs_stale_cached, 1);
     }
 
+    {
+        struct timespec cts;
+        clock_gettime(CLOCK_MONOTONIC, &cts);
+        tile->created_ns = (uint64_t)cts.tv_sec * 1000000000ULL + (uint64_t)cts.tv_nsec;
+    }
+
     fv_tile_cache_put(&doc->tiles, &job->key, tile);
     fv_tile_unref(tile);
 

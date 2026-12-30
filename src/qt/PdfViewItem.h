@@ -148,6 +148,7 @@ public:
         uint64_t uniqueDisplayed = 0;
         uint64_t uniqueNeverDisplayed = 0;
         uint64_t uniqueReused2Plus = 0;
+        uint64_t evictedUnused = 0;
         uint64_t staleUploaded = 0;
         uint64_t staleDisplayed = 0;
         uint64_t staleReusedCrossLevel = 0;
@@ -238,6 +239,7 @@ private:
         uint64_t lastUsedTick = 0;
         bool usedThisFrame = false;
         uint64_t uploadTimeNs = 0;
+        uint64_t renderCompletedNs = 0;
         uint64_t firstDisplayNs = 0;
         uint64_t displayCount = 0;
         int firstDisplayedLevel = -999;
@@ -294,6 +296,8 @@ private:
     QVector<double> m_pageH;
     QVector<double> m_pagePtW;
     QVector<double> m_pagePtH;
+    bool m_geomValid = false;
+    int m_geomRotation = -1;
     double m_totalH = 0.0;
     double m_maxW = 0.0;
     double m_scrollX = 0.0;
@@ -311,6 +315,8 @@ private:
     QHash<BaseKey, BaseEntry> m_basePool;
     /* High-resolution LRU tile pyramid pool (strictly bounded by m_gpuBudgetMB) */
     QHash<TileKey, GpuTileEntry> m_gpuPool;
+    /* Fast per-page index of resident pyramid levels (avoids scanning full m_gpuPool) */
+    QHash<int, QVector<int>> m_pageLevels;
     int m_gpuBudgetMB = 256;
     std::atomic<bool> m_clearGpuPending{false};
     std::atomic<bool> m_highResSuspended{false};

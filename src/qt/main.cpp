@@ -79,6 +79,10 @@ int main(int argc, char *argv[]) {
             rhiArg = QString::fromLocal8Bit(argv[++i]).toLower();
         } else if (a == QStringLiteral("--gpu-budget-mb") && i + 1 < argc) {
             gpuBudgetMB = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (a == QStringLiteral("--cpu-budget-mb") && i + 1 < argc) {
+            qputenv("FOLVO_CPU_BUDGET_MB", argv[++i]);
+        } else if (a == QStringLiteral("--store-budget-mb") && i + 1 < argc) {
+            qputenv("FOLVO_STORE_BUDGET_MB", argv[++i]);
         } else if (a == QStringLiteral("--screenshot-dir") && i + 1 < argc) {
             screenshotDir = QString::fromLocal8Bit(argv[++i]);
         } else if (!a.startsWith('-') && startupFile.isEmpty()) {
@@ -320,6 +324,8 @@ int main(int argc, char *argv[]) {
                     "    \"unique_uploaded\": %llu,\n"
                     "    \"unique_displayed\": %llu,\n"
                     "    \"unique_never_displayed\": %llu,\n"
+                    "    \"evicted_unused\": %llu,\n"
+                    "    \"rendered_never_uploaded\": %llu,\n"
                     "    \"unique_reused_2plus\": %llu,\n"
                     "    \"unique_reuse_pct\": %.2f,\n"
                     "    \"stale_uploaded\": %llu,\n"
@@ -391,6 +397,11 @@ int main(int argc, char *argv[]) {
                     static_cast<unsigned long long>(lt.uniqueUploaded),
                     static_cast<unsigned long long>(lt.uniqueDisplayed),
                     static_cast<unsigned long long>(lt.uniqueNeverDisplayed),
+                    static_cast<unsigned long long>(lt.evictedUnused),
+                    static_cast<unsigned long long>(
+                        (pc.jobs_rendered + pc.jobs_stale_cached > lt.uniqueUploaded)
+                            ? (pc.jobs_rendered + pc.jobs_stale_cached - lt.uniqueUploaded)
+                            : 0ULL),
                     static_cast<unsigned long long>(lt.uniqueReused2Plus),
                     uniqueReusePct,
                     static_cast<unsigned long long>(lt.staleUploaded),

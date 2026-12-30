@@ -22,6 +22,7 @@ struct fv_tile_buf {
     int stride;
     uint8_t *rgba;
     size_t byte_size;
+    uint64_t created_ns;
 };
 
 fv_tile_buf *fv_tile_buf_alloc(int width, int height);

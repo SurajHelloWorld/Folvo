@@ -204,6 +204,7 @@ int            fv_tile_width(const fv_tile_buf *t);
 int            fv_tile_height(const fv_tile_buf *t);
 int            fv_tile_stride(const fv_tile_buf *t);
 const uint8_t *fv_tile_pixels(const fv_tile_buf *t);
+uint64_t       fv_tile_created_ns(const fv_tile_buf *t);
 void           fv_tile_unref(fv_tile_buf *t);
 
 /* Bump view generation so stale queued tiles are skipped immediately. */

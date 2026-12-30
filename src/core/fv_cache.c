@@ -42,6 +42,7 @@ int fv_tile_width(const fv_tile_buf *t) { return t ? t->width : 0; }
 int fv_tile_height(const fv_tile_buf *t) { return t ? t->height : 0; }
 int fv_tile_stride(const fv_tile_buf *t) { return t ? t->stride : 0; }
 const uint8_t *fv_tile_pixels(const fv_tile_buf *t) { return t ? t->rgba : NULL; }
+uint64_t fv_tile_created_ns(const fv_tile_buf *t) { return t ? t->created_ns : 0; }
 
 /* ── Tile Cache Key Hashing ────────────────────────────────────── */
 static uint64_t splitmix64(uint64_t x) {

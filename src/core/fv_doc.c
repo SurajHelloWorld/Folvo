@@ -6,14 +6,50 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static size_t detect_total_ram_mb(void) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages <= 0 || psize <= 0) return 8192;
+    return (size_t)((double)pages * (double)psize / (1024.0 * 1024.0));
+}
+
 fv_config fv_default_config(void) {
     fv_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.tile_size = 512;
-    cfg.tile_cache_bytes = 256u << 20;   /* 256 MiB */
-    cfg.dlist_cache_pages = 64;
-    cfg.stext_cache_pages = 48;
-    cfg.mupdf_store_bytes = 128u << 20;  /* 128 MiB */
+
+    size_t ram_mb = detect_total_ram_mb();
+    if (ram_mb <= 4608) {
+        /* 4 GiB laptop / low-memory system */
+        cfg.tile_cache_bytes = 96u << 20;
+        cfg.mupdf_store_bytes = 48u << 20;
+        cfg.dlist_cache_pages = 24;
+        cfg.stext_cache_pages = 24;
+    } else if (ram_mb <= 9216) {
+        /* 8 GiB budget laptop / integrated GPU */
+        cfg.tile_cache_bytes = 160u << 20;
+        cfg.mupdf_store_bytes = 64u << 20;
+        cfg.dlist_cache_pages = 40;
+        cfg.stext_cache_pages = 32;
+    } else {
+        /* 12+ GiB desktop baseline (Build 5 parity) */
+        cfg.tile_cache_bytes = 256u << 20;   /* 256 MiB */
+        cfg.mupdf_store_bytes = 128u << 20;  /* 128 MiB */
+        cfg.dlist_cache_pages = 64;
+        cfg.stext_cache_pages = 48;
+    }
+
+    const char *env_cpu = getenv("FOLVO_CPU_BUDGET_MB");
+    if (env_cpu && *env_cpu) {
+        int mb = atoi(env_cpu);
+        if (mb >= 16 && mb <= 2048) cfg.tile_cache_bytes = (size_t)mb << 20;
+    }
+    const char *env_store = getenv("FOLVO_STORE_BUDGET_MB");
+    if (env_store && *env_store) {
+        int mb = atoi(env_store);
+        if (mb >= 16 && mb <= 1024) cfg.mupdf_store_bytes = (size_t)mb << 20;
+    }
+
     cfg.worker_threads = 0;              /* auto */
     cfg.enable_bg_index = false;
     return cfg;
