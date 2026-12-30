@@ -38,6 +38,29 @@ target_include_directories(folvo_core PUBLIC
 
 target_compile_options(folvo_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 
+include(CheckCSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${MUPDF_INCLUDE_DIRS})
+set(_FOLVO_OLD_TRY_COMPILE_TYPE ${CMAKE_TRY_COMPILE_TARGET_TYPE})
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+check_c_source_compiles("
+#include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
+int main(void) {
+    fz_context *ctx = NULL;
+    pdf_document *doc = NULL;
+    int pages[1] = {0};
+    pdf_rearrange_pages(ctx, doc, 1, pages, (pdf_clean_options_structure)0);
+    return 0;
+}
+" FOLVO_MUPDF_REARRANGE_5ARGS)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE ${_FOLVO_OLD_TRY_COMPILE_TYPE})
+unset(_FOLVO_OLD_TRY_COMPILE_TYPE)
+unset(CMAKE_REQUIRED_INCLUDES)
+
+if(FOLVO_MUPDF_REARRANGE_5ARGS)
+    target_compile_definitions(folvo_core PRIVATE FOLVO_MUPDF_REARRANGE_5ARGS=1)
+endif()
+
 find_library(MUPDF_SHARED_LIB NAMES libmupdf.so HINTS ${MUPDF_LIBRARY_DIRS})
 if(MUPDF_SHARED_LIB)
     set(FOLVO_MUPDF_LIBS ${MUPDF_LIBRARIES})

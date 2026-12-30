@@ -116,6 +116,7 @@ cat > "$APPDIR/folvo.svg" <<'SVG'
 </svg>
 SVG
 cp "$APPDIR/folvo.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/folvo.svg"
+ln -sf folvo.svg "$APPDIR/.DirIcon"
 
 # Desktop entry
 cat > "$APPDIR/folvo.desktop" <<'DESK'

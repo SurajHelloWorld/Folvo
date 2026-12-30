@@ -87,7 +87,11 @@ fv_status fv_edit_move_page(fv_doc *doc, int from_page, int to_page) {
     pthread_mutex_lock(&doc->doc_mu);
     if (!doc->pdf) { free(order); pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
     fz_try(doc->ctx) {
+#ifdef FOLVO_MUPDF_REARRANGE_5ARGS
+        pdf_rearrange_pages(doc->ctx, doc->pdf, n, order, (pdf_clean_options_structure)0);
+#else
         pdf_rearrange_pages(doc->ctx, doc->pdf, n, order);
+#endif
         doc->is_dirty = true;
     }
     fz_catch(doc->ctx) {
@@ -122,7 +126,11 @@ fv_status fv_edit_duplicate_page(fv_doc *doc, int page, int *out_new_page) {
     pthread_mutex_lock(&doc->doc_mu);
     if (!doc->pdf) { free(order); pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
     fz_try(doc->ctx) {
+#ifdef FOLVO_MUPDF_REARRANGE_5ARGS
+        pdf_rearrange_pages(doc->ctx, doc->pdf, n + 1, order, (pdf_clean_options_structure)0);
+#else
         pdf_rearrange_pages(doc->ctx, doc->pdf, n + 1, order);
+#endif
         doc->is_dirty = true;
     }
     fz_catch(doc->ctx) {
