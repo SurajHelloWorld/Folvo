@@ -681,3 +681,146 @@ fv_status fv_redo(fv_doc *doc, int *out_page) {
     pthread_mutex_unlock(&doc->undo_mu);
     return st;
 }
+
+fv_status fv_annot_set_color(fv_doc *doc, int page, int annot_index, const float color[3]) {
+    if (!doc || !color) return FV_ERR_IO;
+    if (page < 0 || page >= fv_page_count(doc)) return FV_ERR_RANGE;
+
+    fv_status st = FV_OK;
+    pthread_mutex_lock(&doc->doc_mu);
+    if (!doc->pdf) { pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
+    pdf_page *p = NULL;
+    fz_var(p);
+    fz_try(doc->ctx) {
+        p = pdf_load_page(doc->ctx, doc->pdf, page);
+        pdf_annot *a = find_annot_by_index(doc->ctx, p, annot_index);
+        if (!a) st = FV_ERR_RANGE;
+        else {
+            pdf_set_annot_color(doc->ctx, a, 3, color);
+            pdf_set_annot_modification_date(doc->ctx, a, (int64_t)time(NULL));
+            pdf_update_annot(doc->ctx, a);
+            doc->is_dirty = true;
+        }
+    }
+    fz_always(doc->ctx) {
+        if (p) fz_drop_page(doc->ctx, (fz_page *)p);
+    }
+    fz_catch(doc->ctx) {
+        fv_set_error(doc, "%s", fz_caught_message(doc->ctx));
+        st = FV_ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&doc->doc_mu);
+    if (st == FV_OK) fv_invalidate_page(doc, page);
+    return st;
+}
+
+fv_status fv_annot_set_opacity(fv_doc *doc, int page, int annot_index, float opacity) {
+    if (!doc) return FV_ERR_IO;
+    if (page < 0 || page >= fv_page_count(doc)) return FV_ERR_RANGE;
+    if (opacity < 0.0f) opacity = 0.0f;
+    if (opacity > 1.0f) opacity = 1.0f;
+
+    fv_status st = FV_OK;
+    pthread_mutex_lock(&doc->doc_mu);
+    if (!doc->pdf) { pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
+    pdf_page *p = NULL;
+    fz_var(p);
+    fz_try(doc->ctx) {
+        p = pdf_load_page(doc->ctx, doc->pdf, page);
+        pdf_annot *a = find_annot_by_index(doc->ctx, p, annot_index);
+        if (!a) st = FV_ERR_RANGE;
+        else {
+            pdf_set_annot_opacity(doc->ctx, a, opacity);
+            pdf_set_annot_modification_date(doc->ctx, a, (int64_t)time(NULL));
+            pdf_update_annot(doc->ctx, a);
+            doc->is_dirty = true;
+        }
+    }
+    fz_always(doc->ctx) {
+        if (p) fz_drop_page(doc->ctx, (fz_page *)p);
+    }
+    fz_catch(doc->ctx) {
+        fv_set_error(doc, "%s", fz_caught_message(doc->ctx));
+        st = FV_ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&doc->doc_mu);
+    if (st == FV_OK) fv_invalidate_page(doc, page);
+    return st;
+}
+
+fv_status fv_annot_move_quads(fv_doc *doc, int page, int annot_index, const fv_quad *quads, int quad_count) {
+    if (!doc || !quads || quad_count <= 0) return FV_ERR_IO;
+    if (page < 0 || page >= fv_page_count(doc)) return FV_ERR_RANGE;
+
+    fz_quad *fq = (fz_quad *)malloc((size_t)quad_count * sizeof(fz_quad));
+    if (!fq) return FV_ERR_MEMORY;
+    for (int i = 0; i < quad_count; i++) {
+        fq[i].ul = fz_make_point(quads[i].ulx, quads[i].uly);
+        fq[i].ur = fz_make_point(quads[i].urx, quads[i].ury);
+        fq[i].ll = fz_make_point(quads[i].llx, quads[i].lly);
+        fq[i].lr = fz_make_point(quads[i].lrx, quads[i].lry);
+    }
+
+    fv_status st = FV_OK;
+    pthread_mutex_lock(&doc->doc_mu);
+    if (!doc->pdf) { free(fq); pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
+    pdf_page *p = NULL;
+    fz_var(p);
+    fz_try(doc->ctx) {
+        p = pdf_load_page(doc->ctx, doc->pdf, page);
+        pdf_annot *a = find_annot_by_index(doc->ctx, p, annot_index);
+        if (!a) st = FV_ERR_RANGE;
+        else if (!pdf_annot_has_quad_points(doc->ctx, a)) st = FV_ERR_UNSUPPORTED;
+        else {
+            pdf_set_annot_quad_points(doc->ctx, a, quad_count, fq);
+            pdf_set_annot_modification_date(doc->ctx, a, (int64_t)time(NULL));
+            pdf_update_annot(doc->ctx, a);
+            doc->is_dirty = true;
+        }
+    }
+    fz_always(doc->ctx) {
+        if (p) fz_drop_page(doc->ctx, (fz_page *)p);
+    }
+    fz_catch(doc->ctx) {
+        fv_set_error(doc, "%s", fz_caught_message(doc->ctx));
+        st = FV_ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&doc->doc_mu);
+    free(fq);
+    if (st == FV_OK) fv_invalidate_page(doc, page);
+    return st;
+}
+
+fv_status fv_annot_move_rect(fv_doc *doc, int page, int annot_index, fv_rect new_rect) {
+    if (!doc) return FV_ERR_IO;
+    if (page < 0 || page >= fv_page_count(doc)) return FV_ERR_RANGE;
+
+    fv_status st = FV_OK;
+    fz_rect r = {new_rect.x0, new_rect.y0, new_rect.x1, new_rect.y1};
+    pthread_mutex_lock(&doc->doc_mu);
+    if (!doc->pdf) { pthread_mutex_unlock(&doc->doc_mu); return FV_ERR_UNSUPPORTED; }
+    pdf_page *p = NULL;
+    fz_var(p);
+    fz_try(doc->ctx) {
+        p = pdf_load_page(doc->ctx, doc->pdf, page);
+        pdf_annot *a = find_annot_by_index(doc->ctx, p, annot_index);
+        if (!a) st = FV_ERR_RANGE;
+        else if (!pdf_annot_has_rect(doc->ctx, a)) st = FV_ERR_UNSUPPORTED;
+        else {
+            pdf_set_annot_rect(doc->ctx, a, r);
+            pdf_set_annot_modification_date(doc->ctx, a, (int64_t)time(NULL));
+            pdf_update_annot(doc->ctx, a);
+            doc->is_dirty = true;
+        }
+    }
+    fz_always(doc->ctx) {
+        if (p) fz_drop_page(doc->ctx, (fz_page *)p);
+    }
+    fz_catch(doc->ctx) {
+        fv_set_error(doc, "%s", fz_caught_message(doc->ctx));
+        st = FV_ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&doc->doc_mu);
+    if (st == FV_OK) fv_invalidate_page(doc, page);
+    return st;
+}

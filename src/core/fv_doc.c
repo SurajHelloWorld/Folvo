@@ -19,6 +19,35 @@ fv_config fv_default_config(void) {
     return cfg;
 }
 
+fv_config fv_config_for_tier(fv_hw_tier tier) {
+    fv_config cfg = fv_default_config();
+    switch (tier) {
+        case FV_TIER_MINIMUM:
+            cfg.tile_cache_bytes = 64u << 20;   /* 128 MiB total target */
+            cfg.mupdf_store_bytes = 32u << 20;  /* 32 MiB MuPDF store */
+            cfg.dlist_cache_pages = 16;
+            cfg.stext_cache_pages = 16;
+            cfg.worker_threads = 1;
+            break;
+        case FV_TIER_EVERYDAY:
+            cfg.tile_cache_bytes = 160u << 20;  /* 256 MiB total target */
+            cfg.mupdf_store_bytes = 64u << 20;  /* 64 MiB MuPDF store */
+            cfg.dlist_cache_pages = 32;
+            cfg.stext_cache_pages = 32;
+            cfg.worker_threads = 2;
+            break;
+        case FV_TIER_DESKTOP:
+        default:
+            cfg.tile_cache_bytes = 320u << 20;  /* 512 MiB total target */
+            cfg.mupdf_store_bytes = 128u << 20; /* 128 MiB MuPDF store */
+            cfg.dlist_cache_pages = 64;
+            cfg.stext_cache_pages = 48;
+            cfg.worker_threads = 0;             /* auto */
+            break;
+    }
+    return cfg;
+}
+
 static int detect_worker_count(int requested) {
     if (requested > 0) return requested > 16 ? 16 : requested;
     long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -52,6 +81,7 @@ void fv_resize_page_arrays(fv_doc *doc, int new_count) {
 }
 
 static void probe_initial_geoms(fv_doc *doc) {
+    if (doc->cfg.skip_initial_probe) return;
     /* Fast path: probe all pages if <= 150, else first 16 for instant cold open. */
     int limit = doc->page_count <= 150 ? doc->page_count : 16;
     for (int i = 0; i < limit; i++) {
@@ -137,6 +167,9 @@ fv_status fv_open(const char *path, const char *password, const fv_config *cfg, 
 
             int n = fz_count_pages(doc->ctx, doc->fzdoc);
             fv_resize_page_arrays(doc, n);
+            atomic_init(&doc->layer_rev, 1);
+            uint64_t lhash = fv_layers_compute_hash_locked(doc);
+            atomic_init(&doc->layer_cfg_hash, lhash);
         }
     }
     fz_catch(doc->ctx) {

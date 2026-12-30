@@ -56,6 +56,7 @@ uint64_t fv_tile_key_hash(const fv_tile_key *k) {
     h ^= splitmix64(((uint64_t)(uint32_t)k->scale_q << 32) | (uint32_t)k->rotation);
     h ^= splitmix64(((uint64_t)(uint32_t)k->tile_x << 32) | (uint32_t)k->tile_y);
     h ^= splitmix64((uint64_t)k->page_rev * 0x517cc1b727220a95ULL);
+    h ^= splitmix64(k->layer_cfg_hash);
     return h;
 }
 
@@ -65,7 +66,8 @@ bool fv_tile_key_eq(const fv_tile_key *a, const fv_tile_key *b) {
            a->rotation == b->rotation &&
            a->tile_x == b->tile_x &&
            a->tile_y == b->tile_y &&
-           a->page_rev == b->page_rev;
+           a->page_rev == b->page_rev &&
+           a->layer_cfg_hash == b->layer_cfg_hash;
 }
 
 /* ── Byte-budgeted Tile LRU Cache ──────────────────────────────── */
@@ -232,8 +234,13 @@ static void dl_lru_push_front(fv_dlist_cache *c, fv_dlist_entry *e) {
     c->lru_head = e;
 }
 
+static size_t dlist_bucket(int page, uint64_t layer_cfg_hash) {
+    uint64_t h = splitmix64((uint64_t)(uint32_t)page ^ splitmix64(layer_cfg_hash));
+    return (size_t)(h & (FV_DLIST_HASH_BUCKETS - 1));
+}
+
 static void dl_hash_remove(fv_dlist_cache *c, fv_dlist_entry *e) {
-    size_t b = (size_t)((uint32_t)e->page & (FV_DLIST_HASH_BUCKETS - 1));
+    size_t b = dlist_bucket(e->page, e->layer_cfg_hash);
     fv_dlist_entry **pp = &c->buckets[b];
     while (*pp) {
         if (*pp == e) {
@@ -265,16 +272,18 @@ void fv_dlist_cache_destroy(fv_dlist_cache *c, fz_context *ctx) {
     pthread_mutex_destroy(&c->mu);
 }
 
-fz_display_list *fv_dlist_cache_get(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, fz_rect *out_box) {
-    size_t b = (size_t)((uint32_t)page & (FV_DLIST_HASH_BUCKETS - 1));
+fz_display_list *fv_dlist_cache_get(fv_dlist_cache *c, fz_context *ctx, int page,
+                                    uint32_t page_rev, uint64_t layer_cfg_hash, fz_rect *out_box) {
+    size_t b = dlist_bucket(page, layer_cfg_hash);
     pthread_mutex_lock(&c->mu);
     fv_dlist_entry *e = c->buckets[b];
     while (e) {
-        if (e->page == page && e->page_rev == page_rev) {
+        if (e->page == page && e->page_rev == page_rev && e->layer_cfg_hash == layer_cfg_hash) {
             if (e != c->lru_head) {
                 dl_lru_remove(c, e);
                 dl_lru_push_front(c, e);
             }
+            c->hits++;
             if (out_box) *out_box = e->mediabox;
             fz_display_list *res = fz_keep_display_list(ctx, e->dl);
             pthread_mutex_unlock(&c->mu);
@@ -282,17 +291,19 @@ fz_display_list *fv_dlist_cache_get(fv_dlist_cache *c, fz_context *ctx, int page
         }
         e = e->hash_next;
     }
+    c->misses++;
     pthread_mutex_unlock(&c->mu);
     return NULL;
 }
 
-void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, fz_display_list *dl, fz_rect box) {
+void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page,
+                        uint32_t page_rev, uint64_t layer_cfg_hash, fz_display_list *dl, fz_rect box) {
     if (!dl) return;
-    size_t b = (size_t)((uint32_t)page & (FV_DLIST_HASH_BUCKETS - 1));
+    size_t b = dlist_bucket(page, layer_cfg_hash);
     pthread_mutex_lock(&c->mu);
     fv_dlist_entry *e = c->buckets[b];
     while (e) {
-        if (e->page == page) {
+        if (e->page == page && e->layer_cfg_hash == layer_cfg_hash) {
             if (e->page_rev == page_rev) {
                 if (e != c->lru_head) {
                     dl_lru_remove(c, e);
@@ -301,7 +312,7 @@ void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t p
                 pthread_mutex_unlock(&c->mu);
                 return;
             }
-            /* Replace stale revision */
+            /* Replace stale page revision for this same layer config */
             fz_drop_display_list(ctx, e->dl);
             e->dl = fz_keep_display_list(ctx, dl);
             e->page_rev = page_rev;
@@ -332,6 +343,7 @@ void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t p
     }
     ne->page = page;
     ne->page_rev = page_rev;
+    ne->layer_cfg_hash = layer_cfg_hash;
     ne->dl = fz_keep_display_list(ctx, dl);
     ne->mediabox = box;
     ne->hash_next = c->buckets[b];
@@ -342,18 +354,16 @@ void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t p
 }
 
 void fv_dlist_cache_invalidate_page(fv_dlist_cache *c, fz_context *ctx, int page) {
-    size_t b = (size_t)((uint32_t)page & (FV_DLIST_HASH_BUCKETS - 1));
     pthread_mutex_lock(&c->mu);
-    fv_dlist_entry *e = c->buckets[b];
+    fv_dlist_entry *e = c->lru_head;
     while (e) {
-        fv_dlist_entry *next = e->hash_next;
+        fv_dlist_entry *next = e->lru_next;
         if (e->page == page) {
             dl_lru_remove(c, e);
             dl_hash_remove(c, e);
             fz_drop_display_list(ctx, e->dl);
             free(e);
             c->count--;
-            break;
         }
         e = next;
     }

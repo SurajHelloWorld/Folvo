@@ -17,7 +17,9 @@ add_library(folvo_core STATIC
     src/core/fv_locks.c
     src/core/fv_cache.c
     src/core/fv_doc.c
+    src/core/fv_layers.c
     src/core/fv_render.c
+    src/core/fv_session.c
     src/core/fv_text.c
     src/core/fv_ocr.c
     src/core/fv_annot.c
@@ -58,7 +60,15 @@ target_compile_options(folvo-gui PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter
 target_link_libraries(folvo-gui PRIVATE folvo_core ${GTK4_LIBRARIES})
 target_link_directories(folvo-gui PRIVATE ${GTK4_LIBRARY_DIRS})
 
-# ── test_core: Folvo Core integration tests ──────────────────────
+# ── Tests & Deterministic Benchmarks ─────────────────────────────
 add_executable(test_core tests/test_core.c)
 target_compile_options(test_core PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(test_core PRIVATE folvo_core)
+
+add_executable(bench_layers tests/bench_layers.c)
+target_compile_options(bench_layers PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(bench_layers PRIVATE folvo_core)
+
+add_executable(bench_pan tests/bench_pan.c)
+target_compile_options(bench_pan PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(bench_pan PRIVATE folvo_core)

@@ -156,6 +156,12 @@ typedef struct fv_perf_stats {
 typedef void (*fv_tile_ready_cb)(fv_doc *doc, int page, void *user_data);
 typedef void (*fv_search_cb)(fv_doc *doc, const fv_search_hit *hit, bool done, int scanned_pages, void *user_data);
 
+typedef enum fv_hw_tier {
+    FV_TIER_MINIMUM  = 0, /* 2 cores, 4 GiB RAM, 128 MiB budget / 32 MiB store, 1 worker */
+    FV_TIER_EVERYDAY = 1, /* 4 cores, 8 GiB RAM, 256 MiB budget / 64 MiB store, 2 workers */
+    FV_TIER_DESKTOP  = 2, /* 6+ cores, 16 GiB RAM, 512 MiB budget / 128 MiB store, auto workers */
+} fv_hw_tier;
+
 typedef struct fv_config {
     int tile_size;             /* default 512 */
     size_t tile_cache_bytes;   /* default 256 MiB */
@@ -164,11 +170,13 @@ typedef struct fv_config {
     size_t mupdf_store_bytes;  /* default 128 MiB */
     int worker_threads;        /* 0 = auto */
     bool enable_bg_index;      /* lazy full-text trigram index */
+    bool skip_initial_probe;   /* true = zero eager page probing on open (instant jump to page 9,000!) */
     fv_tile_ready_cb on_tile_ready;
     void *on_tile_ready_ud;
 } fv_config;
 
 fv_config fv_default_config(void);
+fv_config fv_config_for_tier(fv_hw_tier tier);
 
 /* ── Lifecycle & Document Info ─────────────────────────────────── */
 fv_status fv_open(const char *path, const char *password, const fv_config *cfg, fv_doc **out_doc);
@@ -311,6 +319,145 @@ fv_status fv_edit_flatten_annots(fv_doc *doc);
 bool      fv_can_save_incremental(fv_doc *doc);
 fv_status fv_save_incremental(fv_doc *doc, double *out_ms);
 fv_status fv_save_as(fv_doc *doc, const char *out_path, bool optimize, bool strip_encryption, double *out_ms);
+
+/* ── Optional Content Groups (PDF Layers) ──────────────────────── */
+typedef struct fv_layer_info {
+    int id;                    /* stable document-scoped index 0..count-1 */
+    char *name;
+    bool enabled;
+} fv_layer_info;
+
+typedef struct fv_layer_change {
+    int layer_id;
+    bool enabled;
+} fv_layer_change;
+
+typedef struct fv_layer_config_info {
+    int index;
+    char *name;
+    char *creator;
+} fv_layer_config_info;
+
+typedef enum fv_layer_ui_type {
+    FV_LAYER_UI_LABEL    = 0,
+    FV_LAYER_UI_CHECKBOX = 1,
+    FV_LAYER_UI_RADIOBOX = 2,
+} fv_layer_ui_type;
+
+typedef struct fv_layer_ui_info {
+    int index;
+    char *text;
+    int depth;
+    fv_layer_ui_type type;
+    bool selected;
+    bool locked;
+} fv_layer_ui_info;
+
+int       fv_layer_count(fv_doc *doc);
+fv_status fv_get_layers(fv_doc *doc, fv_layer_info **out, int *out_count);
+void      fv_free_layers(fv_layer_info *list, int count);
+int       fv_layer_find_by_name(fv_doc *doc, const char *name);
+fv_status fv_layer_set_enabled(fv_doc *doc, int layer_id, bool enabled, uint64_t *out_rev, uint64_t *out_cfg_hash);
+fv_status fv_layer_apply_batch(fv_doc *doc, const fv_layer_change *changes, int count, uint64_t *out_rev, uint64_t *out_cfg_hash);
+void      fv_layer_get_state(fv_doc *doc, uint64_t *out_rev, uint64_t *out_cfg_hash);
+fv_status fv_get_layer_configs(fv_doc *doc, fv_layer_config_info **out, int *out_count);
+void      fv_free_layer_configs(fv_layer_config_info *list, int count);
+fv_status fv_layer_select_config(fv_doc *doc, int config_index, uint64_t *out_rev, uint64_t *out_cfg_hash);
+fv_status fv_get_layer_ui(fv_doc *doc, fv_layer_ui_info **out, int *out_count);
+void      fv_free_layer_ui(fv_layer_ui_info *list, int count);
+fv_status fv_layer_toggle_ui(fv_doc *doc, int ui_index, uint64_t *out_rev, uint64_t *out_cfg_hash);
+fv_status fv_layer_persist_default(fv_doc *doc);
+
+/* ── Extended Annotation Edit API (Section 7) ──────────────────── */
+fv_status fv_annot_set_color(fv_doc *doc, int page, int annot_index, const float color[3]);
+fv_status fv_annot_set_opacity(fv_doc *doc, int page, int annot_index, float opacity);
+fv_status fv_annot_move_quads(fv_doc *doc, int page, int annot_index, const fv_quad *quads, int quad_count);
+fv_status fv_annot_move_rect(fv_doc *doc, int page, int annot_index, fv_rect new_rect);
+fv_status fv_render_page_clipped_exact(fv_doc *doc, int page, float scale, int rotation,
+                                       int x0, int y0, int x1, int y1,
+                                       bool use_display_list, fv_tile_buf **out);
+
+/* ── Headless Async Viewport Session & Scheduler (Sections 4–5) ── */
+typedef struct fv_session fv_session;
+
+typedef enum fv_sched_policy {
+    FV_SCHED_FIFO      = 0, /* One raster job per queued strip/request */
+    FV_SCHED_MERGE_DUE = 1, /* Merge adjacent/overlapping missing strips already due */
+} fv_sched_policy;
+
+typedef enum fv_snap_status {
+    FV_SNAP_NONE      = 0,
+    FV_SNAP_PREVIEW   = 1,
+    FV_SNAP_FINAL     = 2,
+    FV_SNAP_CANCELLED = 3,
+    FV_SNAP_FAILED    = 4,
+} fv_snap_status;
+
+typedef struct fv_view_req {
+    uint64_t generation;
+    int page;
+    float scale;
+    int rotation;
+    int view_x0, view_y0, view_x1, view_y1; /* device-space crop rect */
+    int focus_x, focus_y;
+    bool allow_preview;
+} fv_view_req;
+
+typedef struct fv_snap_tile {
+    fv_tile_buf *buf;          /* immutable refcounted lease */
+    int dst_x, dst_y;          /* device-space origin */
+    int w, h;
+    bool is_preview;
+} fv_snap_tile;
+
+typedef struct fv_snapshot {
+    fv_snap_status status;
+    uint64_t generation;
+    uint64_t seq;
+    int page;
+    uint32_t page_rev;
+    uint64_t layer_rev;
+    uint64_t layer_cfg_hash;
+    float scale;
+    int view_x0, view_y0, view_x1, view_y1;
+    double publish_ms;
+    double job_wall_ms;
+    double job_cpu_ms;
+    int tile_count;
+    fv_snap_tile *tiles;
+    bool exact_complete;
+} fv_snapshot;
+
+typedef struct fv_session_stats {
+    uint64_t submits;
+    uint64_t jobs_dispatched;
+    uint64_t jobs_merged;
+    uint64_t jobs_dropped_stale;
+    uint64_t snapshots_published;
+    uint64_t snapshots_acquired;
+    uint64_t snapshots_released;
+    uint64_t layer_requests;
+    uint64_t layer_applied;
+    uint64_t dlist_rebuilds;
+    uint64_t dlist_cache_hits;
+    double max_submit_ms;
+    double max_acquire_ms;
+    double last_job_wall_ms;
+    double total_job_cpu_ms;
+    double wasted_stale_cpu_ms;
+} fv_session_stats;
+
+fv_session *fv_session_create(fv_doc *doc, fv_sched_policy policy);
+void        fv_session_destroy(fv_session *s);
+fv_status   fv_session_submit_view(fv_session *s, const fv_view_req *req);
+bool        fv_session_acquire_snapshot(fv_session *s, fv_snapshot *out);
+void        fv_session_release_snapshot(fv_session *s, fv_snapshot *snap);
+fv_status   fv_session_request_layer(fv_session *s, int layer_id, bool enabled, uint64_t *out_req_seq);
+fv_status   fv_session_request_layer_batch(fv_session *s, const fv_layer_change *changes, int count, uint64_t *out_req_seq);
+void        fv_session_cancel(fv_session *s);
+void        fv_session_wait_idle(fv_session *s);
+void        fv_session_get_stats(fv_session *s, fv_session_stats *out);
+void        fv_session_reset_stats(fv_session *s);
 
 /* ── Persistent Reading Position (XDG state) ───────────────────── */
 bool fv_state_load(const char *pdf_path, int *out_page, float *out_zoom, int *out_rotation, bool *out_dark);

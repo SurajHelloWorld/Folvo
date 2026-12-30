@@ -25,22 +25,33 @@ static fz_matrix compute_page_ctm(fz_rect bounds, float scale, int rotation, int
     return ctm;
 }
 
-fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint32_t rev, fz_rect *out_box) {
-    fz_display_list *dl = fv_dlist_cache_get(&doc->dlists, tctx, page, rev, out_box);
+fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint32_t rev,
+                                  uint64_t layer_cfg_hash, fz_rect *out_box, bool *out_rebuilt) {
+    if (out_rebuilt) *out_rebuilt = false;
+    fz_display_list *dl = fv_dlist_cache_get(&doc->dlists, tctx, page, rev, layer_cfg_hash, out_box);
     if (dl) return dl;
 
     /* Miss: parse page under doc_mu (MuPDF forbids concurrent page loads on same doc). */
     fz_rect box = fz_empty_rect;
     pthread_mutex_lock(&doc->doc_mu);
     /* Double-check cache in case another worker just built it. */
-    dl = fv_dlist_cache_get(&doc->dlists, tctx, page, rev, out_box);
+    dl = fv_dlist_cache_get(&doc->dlists, tctx, page, rev, layer_cfg_hash, out_box);
     if (dl) {
         pthread_mutex_unlock(&doc->doc_mu);
         return dl;
     }
 
+    /* Verify requested layer_cfg_hash matches currently applied document state before recording! */
+    uint64_t cur_lhash = atomic_load(&doc->layer_cfg_hash);
+    if (layer_cfg_hash != cur_lhash) {
+        pthread_mutex_unlock(&doc->doc_mu);
+        return NULL;
+    }
+
     fz_page *p = NULL;
     fz_display_list *built = NULL;
+    fz_var(p);
+    fz_var(built);
     fz_try(doc->ctx) {
         p = fz_load_page(doc->ctx, doc->fzdoc, page);
         box = fz_bound_page(doc->ctx, p);
@@ -54,6 +65,7 @@ fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint3
     }
 
     if (built) {
+        if (out_rebuilt) *out_rebuilt = true;
         /* Update page geometry opportunistically if unknown */
         pthread_mutex_lock(&doc->geom_mu);
         if (page >= 0 && page < doc->page_count && !doc->geoms[page].known) {
@@ -65,7 +77,7 @@ fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint3
         }
         pthread_mutex_unlock(&doc->geom_mu);
 
-        fv_dlist_cache_put(&doc->dlists, doc->ctx, page, rev, built, box);
+        fv_dlist_cache_put(&doc->dlists, doc->ctx, page, rev, layer_cfg_hash, built, box);
         /* Return a kept handle safe for tctx (display lists share store via root lock). */
         dl = built;
         if (out_box) *out_box = box;
@@ -121,9 +133,10 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
     int pcount = fv_page_count(doc);
     if (job->key.page < 0 || job->key.page >= pcount) return;
 
-    /* Skip obsolete revision */
+    /* Skip obsolete page or layer revision */
     uint32_t cur_rev = atomic_load(&doc->page_revs[job->key.page]);
-    if (job->key.page_rev != cur_rev) return;
+    uint64_t cur_lhash = atomic_load(&doc->layer_cfg_hash);
+    if (job->key.page_rev != cur_rev || job->key.layer_cfg_hash != cur_lhash) return;
 
     /* Skip if already cached (e.g. another worker finished it) */
     fv_tile_buf *existing = fv_tile_cache_get(&doc->tiles, &job->key);
@@ -134,7 +147,8 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
 
     double t0 = fv_now_ms();
     fz_rect box;
-    fz_display_list *dl = fv_acquire_dlist(doc, tctx, job->key.page, job->key.page_rev, &box);
+    fz_display_list *dl = fv_acquire_dlist(doc, tctx, job->key.page, job->key.page_rev,
+                                           job->key.layer_cfg_hash, &box, NULL);
     if (!dl) return;
 
     int full_w = 0, full_h = 0;
@@ -175,8 +189,9 @@ static void execute_render_job(fv_doc *doc, fz_context *tctx, const fv_render_jo
 
     if (!tile) return;
 
-    /* Discard if page was invalidated mid-render */
-    if (atomic_load(&doc->page_revs[job->key.page]) != job->key.page_rev) {
+    /* Discard if page or layer config changed mid-render */
+    if (atomic_load(&doc->page_revs[job->key.page]) != job->key.page_rev ||
+        atomic_load(&doc->layer_cfg_hash) != job->key.layer_cfg_hash) {
         fv_tile_unref(tile);
         return;
     }
@@ -359,6 +374,7 @@ fv_tile_buf *fv_tile_get_or_queue(fv_doc *doc, int page, float scale, int rotati
     key.tile_x = tile_x;
     key.tile_y = tile_y;
     key.page_rev = atomic_load(&doc->page_revs[page]);
+    key.layer_cfg_hash = atomic_load(&doc->layer_cfg_hash);
 
     fv_tile_buf *hit = fv_tile_cache_get(&doc->tiles, &key);
     if (hit) return hit;
@@ -387,6 +403,7 @@ fv_tile_buf *fv_preview_get_or_queue(fv_doc *doc, int page, int target_width, in
     key.tile_x = -1;
     key.tile_y = target_width;
     key.page_rev = atomic_load(&doc->page_revs[page]);
+    key.layer_cfg_hash = atomic_load(&doc->layer_cfg_hash);
 
     fv_tile_buf *hit = fv_tile_cache_get(&doc->tiles, &key);
     if (hit) return hit;
@@ -409,8 +426,9 @@ fv_status fv_render_page_sync(fv_doc *doc, int page, float scale, int rotation, 
     if (scale < 0.05f) scale = 0.05f;
 
     uint32_t rev = atomic_load(&doc->page_revs[page]);
+    uint64_t lhash = atomic_load(&doc->layer_cfg_hash);
     fz_rect box;
-    fz_display_list *dl = fv_acquire_dlist(doc, doc->ctx, page, rev, &box);
+    fz_display_list *dl = fv_acquire_dlist(doc, doc->ctx, page, rev, lhash, &box, NULL);
     if (!dl) return FV_ERR_INTERNAL;
 
     int fw = 0, fh = 0;
@@ -427,6 +445,80 @@ fv_status fv_render_page_sync(fv_doc *doc, int page, float scale, int rotation, 
     return FV_OK;
 }
 
+fv_status fv_render_page_clipped_exact(fv_doc *doc, int page, float scale, int rotation,
+                                       int x0, int y0, int x1, int y1,
+                                       bool use_display_list, fv_tile_buf **out) {
+    if (!doc || !out) return FV_ERR_IO;
+    *out = NULL;
+    if (page < 0 || page >= fv_page_count(doc)) return FV_ERR_RANGE;
+    if (scale < 0.05f) scale = 0.05f;
+    if (x1 <= x0 || y1 <= y0) return FV_ERR_RANGE;
+
+    fz_irect bbox = {x0, y0, x1, y1};
+    int rot = norm_rot(rotation);
+
+    if (use_display_list) {
+        uint32_t rev = atomic_load(&doc->page_revs[page]);
+        uint64_t lhash = atomic_load(&doc->layer_cfg_hash);
+        fz_rect box;
+        fz_display_list *dl = fv_acquire_dlist(doc, doc->ctx, page, rev, lhash, &box, NULL);
+        if (!dl) return FV_ERR_INTERNAL;
+        int fw = 0, fh = 0;
+        fz_matrix ctm = compute_page_ctm(box, scale, rot, &fw, &fh);
+        fz_context *tctx = fz_clone_context(doc->ctx);
+        fv_tile_buf *buf = rasterize_bbox(tctx, dl, ctm, bbox);
+        fz_drop_display_list(tctx, dl);
+        fz_drop_context(tctx);
+        if (!buf) return FV_ERR_MEMORY;
+        *out = buf;
+        return FV_OK;
+    }
+
+    /* Direct stock MuPDF render under doc_mu (reference ground truth). */
+    fv_tile_buf *res = NULL;
+    fv_status st = FV_OK;
+    pthread_mutex_lock(&doc->doc_mu);
+    fz_page *p = NULL;
+    fz_pixmap *pix = NULL;
+    fz_device *dev = NULL;
+    fz_var(p); fz_var(pix); fz_var(dev); fz_var(res);
+    fz_try(doc->ctx) {
+        p = fz_load_page(doc->ctx, doc->fzdoc, page);
+        fz_rect box = fz_bound_page(doc->ctx, p);
+        int fw = 0, fh = 0;
+        fz_matrix ctm = compute_page_ctm(box, scale, rot, &fw, &fh);
+        pix = fz_new_pixmap_with_bbox(doc->ctx, fz_device_rgb(doc->ctx), bbox, NULL, 1);
+        fz_clear_pixmap_with_value(doc->ctx, pix, 255);
+        dev = fz_new_draw_device(doc->ctx, ctm, pix);
+        fz_run_page(doc->ctx, p, dev, fz_identity, NULL);
+        fz_close_device(doc->ctx, dev);
+        fz_drop_device(doc->ctx, dev);
+        dev = NULL;
+        res = fv_tile_buf_alloc(pix->w, pix->h);
+        if (res) {
+            for (int y = 0; y < pix->h; y++) {
+                memcpy(res->rgba + (size_t)y * (size_t)res->stride,
+                       pix->samples + (size_t)y * (size_t)pix->stride,
+                       (size_t)pix->w * 4u);
+            }
+        }
+    }
+    fz_always(doc->ctx) {
+        if (dev) fz_drop_device(doc->ctx, dev);
+        if (pix) fz_drop_pixmap(doc->ctx, pix);
+        if (p) fz_drop_page(doc->ctx, p);
+    }
+    fz_catch(doc->ctx) {
+        if (res) { fv_tile_unref(res); res = NULL; }
+        st = FV_ERR_INTERNAL;
+    }
+    pthread_mutex_unlock(&doc->doc_mu);
+    if (st != FV_OK) return st;
+    if (!res) return FV_ERR_MEMORY;
+    *out = res;
+    return FV_OK;
+}
+
 fv_status fv_render_region_sync(fv_doc *doc, int page, fv_rect clip, float scale, int rotation, fv_tile_buf **out) {
     if (!doc || !out) return FV_ERR_IO;
     *out = NULL;
@@ -434,8 +526,9 @@ fv_status fv_render_region_sync(fv_doc *doc, int page, fv_rect clip, float scale
     if (scale < 0.05f) scale = 0.05f;
 
     uint32_t rev = atomic_load(&doc->page_revs[page]);
+    uint64_t lhash = atomic_load(&doc->layer_cfg_hash);
     fz_rect box;
-    fz_display_list *dl = fv_acquire_dlist(doc, doc->ctx, page, rev, &box);
+    fz_display_list *dl = fv_acquire_dlist(doc, doc->ctx, page, rev, lhash, &box, NULL);
     if (!dl) return FV_ERR_INTERNAL;
 
     int fw = 0, fh = 0;

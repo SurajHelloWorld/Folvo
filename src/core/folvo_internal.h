@@ -30,11 +30,12 @@ fv_tile_buf *fv_tile_buf_ref(fv_tile_buf *t);
 /* ── Tile Cache Key & Entry ────────────────────────────────────── */
 typedef struct fv_tile_key {
     int page;
-    int scale_q;       /* round(scale * 1000) */
-    int rotation;      /* 0, 90, 180, 270 */
-    int tile_x;        /* tile index X (or -1 for full-page preview) */
-    int tile_y;        /* tile index Y (or target_width for preview) */
-    uint32_t page_rev; /* bumped on page edit/annot */
+    int scale_q;             /* round(scale * 1000) */
+    int rotation;            /* 0, 90, 180, 270 */
+    int tile_x;              /* tile index X (or -1 for full-page preview) */
+    int tile_y;              /* tile index Y (or target_width for preview) */
+    uint32_t page_rev;       /* bumped on page edit/annot */
+    uint64_t layer_cfg_hash; /* effective OCG visibility hash (zero stale layers!) */
 } fv_tile_key;
 
 typedef struct fv_tile_entry {
@@ -57,10 +58,11 @@ typedef struct fv_tile_cache {
     uint64_t misses;
 } fv_tile_cache;
 
-/* ── Display List Cache ────────────────────────────────────────── */
+/* ── Display List Cache (keyed by page + page_rev + layer_cfg_hash) ─ */
 typedef struct fv_dlist_entry {
     int page;
     uint32_t page_rev;
+    uint64_t layer_cfg_hash;
     fz_display_list *dl;
     fz_rect mediabox;
     struct fv_dlist_entry *hash_next;
@@ -75,6 +77,8 @@ typedef struct fv_dlist_cache {
     fv_dlist_entry *lru_tail;
     int count;
     int capacity;
+    uint64_t hits;
+    uint64_t misses;
 } fv_dlist_cache;
 
 /* ── Structured Text Cache ─────────────────────────────────────── */
@@ -212,6 +216,11 @@ struct fv_doc {
     _Atomic uint32_t *page_revs;
     _Atomic int geom_scanned;
 
+    /* Optional content (OCG layer) monotonic revision + effective state hash */
+    _Atomic uint64_t layer_rev;
+    _Atomic uint64_t layer_cfg_hash;
+    int layer_count_cached;
+
     /* Caches */
     fv_tile_cache tiles;
     fv_dlist_cache dlists;
@@ -258,8 +267,8 @@ void fv_tile_cache_clear(fv_tile_cache *c);
 
 void fv_dlist_cache_init(fv_dlist_cache *c, int capacity);
 void fv_dlist_cache_destroy(fv_dlist_cache *c, fz_context *ctx);
-fz_display_list *fv_dlist_cache_get(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, fz_rect *out_box);
-void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, fz_display_list *dl, fz_rect box);
+fz_display_list *fv_dlist_cache_get(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, uint64_t layer_cfg_hash, fz_rect *out_box);
+void fv_dlist_cache_put(fv_dlist_cache *c, fz_context *ctx, int page, uint32_t page_rev, uint64_t layer_cfg_hash, fz_display_list *dl, fz_rect box);
 void fv_dlist_cache_invalidate_page(fv_dlist_cache *c, fz_context *ctx, int page);
 void fv_dlist_cache_clear(fv_dlist_cache *c, fz_context *ctx);
 
@@ -270,8 +279,13 @@ void fv_stext_cache_put(fv_stext_cache *c, fz_context *ctx, int page, uint32_t p
 void fv_stext_cache_invalidate_page(fv_stext_cache *c, fz_context *ctx, int page);
 void fv_stext_cache_clear(fv_stext_cache *c, fz_context *ctx);
 
-/* Obtain a kept display list for a page (cache hit or build under doc_mu). */
-fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint32_t rev, fz_rect *out_box);
+/* Compute effective OCG hash while holding doc->doc_mu. */
+uint64_t fv_layers_compute_hash_locked(fv_doc *doc);
+
+/* Obtain a kept display list for a page + layer configuration (cache hit or build under doc_mu). */
+fz_display_list *fv_acquire_dlist(fv_doc *doc, fz_context *tctx, int page, uint32_t rev,
+                                  uint64_t layer_cfg_hash, fz_rect *out_box, bool *out_rebuilt);
+
 /* Obtain a kept stext page for a page (caller must call fz_drop_stext_page under doc->ctx). */
 fz_stext_page *fv_acquire_stext(fv_doc *doc, int page);
 
