@@ -59,6 +59,7 @@ int main(int argc, char *argv[]) {
     bool startupPerf = false;
     bool benchMode = false;
     bool suspendTestMode = false;
+    bool soak120Mode = false;
     int gpuBudgetMB = -1;
 
     for (int i = 1; i < argc; ++i) {
@@ -70,6 +71,9 @@ int main(int argc, char *argv[]) {
             startupPerf = true;
         } else if (a == QStringLiteral("--suspend-render-test")) {
             suspendTestMode = true;
+            startupPerf = true;
+        } else if (a == QStringLiteral("--soak-120s")) {
+            soak120Mode = true;
             startupPerf = true;
         } else if (a == QStringLiteral("--rhi") && i + 1 < argc) {
             rhiArg = QString::fromLocal8Bit(argv[++i]).toLower();
@@ -108,7 +112,7 @@ int main(int argc, char *argv[]) {
                 QCoreApplication::exit(-1);
                 return;
             }
-            if ((!benchMode && !suspendTestMode) || !obj) return;
+            if ((!benchMode && !suspendTestMode && !soak120Mode) || !obj) return;
 
             auto *win = qobject_cast<QQuickWindow *>(obj);
             auto *pdf = obj->findChild<PdfViewItem *>();
@@ -135,6 +139,12 @@ int main(int argc, char *argv[]) {
                 double baseReadyMs = -1.0;
                 double firstVisibleMs = -1.0;
                 double finalSettleMs = 0.0;
+                double zoomWallMs = 0.0;
+                double panWallMs = 0.0;
+
+                int visibilityChanges = 0;
+                bool interruptedByUnexpose = false;
+                bool everExposed = false;
 
                 double minValidCovPct = 100.0;
                 double sumValidCovPct = 0.0;
@@ -146,6 +156,7 @@ int main(int argc, char *argv[]) {
                 int partialFrames = 0;
                 int step = 0;
                 int nextShotIdx = 0;
+                int lastSoakSampleSec = -1;
 
                 qint64 postBaseUpBytesStart = 0;
                 qint64 postBaseUpCountStart = 0;
@@ -162,6 +173,20 @@ int main(int argc, char *argv[]) {
             st->phaseTimer.start();
             st->frameTimer.start();
 
+            /* Track window exposure / visibility to flag interrupted benchmarks */
+            QObject::connect(win, &QWindow::visibleChanged, pdf, [st](bool vis) {
+                st->visibilityChanges++;
+                if (!vis && (st->phase == BenchState::RunSeq || st->phase == BenchState::HighMagPan)) {
+                    st->interruptedByUnexpose = true;
+                }
+            });
+            QObject::connect(win, &QWindow::visibilityChanged, pdf, [st, win]() {
+                st->visibilityChanges++;
+                if (!win->isExposed() && (st->phase == BenchState::RunSeq || st->phase == BenchState::HighMagPan)) {
+                    st->interruptedByUnexpose = true;
+                }
+            });
+
             const double screenHz = (win->screen() && win->screen()->refreshRate() > 1.0)
                                         ? win->screen()->refreshRate()
                                         : 60.0;
@@ -172,12 +197,10 @@ int main(int argc, char *argv[]) {
             auto maybeSaveShot = [win, screenshotDir](const QString &name) {
                 if (screenshotDir.isEmpty()) return;
                 const QImage img = win->grabWindow();
-                if (!img.isNull()) {
-                    img.save(QDir(screenshotDir).filePath(name));
-                }
+                if (!img.isNull()) img.save(QDir(screenshotDir).filePath(name));
             };
 
-            auto printReport = [st, win, pdf, startupFile, screenHz, suspendTestMode]() {
+            auto printReport = [st, win, pdf, startupFile, screenHz, suspendTestMode, soak120Mode]() {
                 struct rusage ruEnd{};
                 getrusage(RUSAGE_SELF, &ruEnd);
                 const double wallMs = st->totalTimer.nsecsElapsed() / 1e6;
@@ -186,6 +209,8 @@ int main(int argc, char *argv[]) {
 
                 fv_render_perf_counters pc{};
                 pdf->getPerfCounters(&pc);
+                const auto lt = pdf->getTileLifetimeStats();
+                const auto rq = pdf->getResQualityStats();
                 int wMax = 0, wNav = 0, wCur = 0;
                 pdf->getWorkerCaps(&wMax, &wNav, &wCur);
                 fv_perf_stats ps{};
@@ -203,11 +228,13 @@ int main(int argc, char *argv[]) {
                 const qint64 postUpCount = pdf->uploadCountTotal() - st->postBaseUpCountStart;
                 const double totalCpuMs = userMs + sysMs;
                 const double avgCpuPct = wallMs > 0.0 ? (100.0 * totalCpuMs / wallMs) : 0.0;
-                const uint64_t totalJobs = pc.jobs_rendered + pc.jobs_stale_cached + pc.jobs_discarded;
-                const uint64_t reuseHits = pdf->cacheHitsTotal();
-                const double tileReusePct = (reuseHits + totalJobs) > 0
-                                                ? (100.0 * reuseHits / static_cast<double>(reuseHits + totalJobs))
-                                                : 0.0;
+                const double uniqueReusePct = lt.uniqueDisplayed > 0
+                                                  ? (100.0 * lt.uniqueReused2Plus / static_cast<double>(lt.uniqueDisplayed))
+                                                  : 0.0;
+                const double avgC2D = lt.completeToDisplaySamples > 0
+                                          ? (lt.sumCompleteToDisplayMs / lt.completeToDisplaySamples)
+                                          : 0.0;
+                const double rqDen = rq.samples > 0 ? static_cast<double>(rq.samples) : 1.0;
 
                 const double zP50 = percentile(st->zoomFrameMs, 0.50);
                 const double zP95 = percentile(st->zoomFrameMs, 0.95);
@@ -217,10 +244,15 @@ int main(int argc, char *argv[]) {
                 const double pP95 = percentile(st->panFrameMs, 0.95);
                 const double pP99 = percentile(st->panFrameMs, 0.99);
                 const double pMax = percentile(st->panFrameMs, 1.00);
+                const double zActualFps = st->zoomWallMs > 0.0 ? (1000.0 * st->zoomFrameMs.size() / st->zoomWallMs) : 0.0;
+                const double pActualFps = st->panWallMs > 0.0 ? (1000.0 * st->panFrameMs.size() / st->panWallMs) : 0.0;
+
+                const char *modeStr = soak120Mode ? "soak_120s"
+                                      : (suspendTestMode ? "suspend_render_10s" : "center_anchored_pyramid");
 
                 std::printf(
                     "{\n"
-                    "  \"benchmark_version\": \"3.1\",\n"
+                    "  \"benchmark_version\": \"3.2\",\n"
                     "  \"mode\": \"%s\",\n"
                     "  \"git_commit\": \"%s\",\n"
                     "  \"rpm_release\": \"%s\",\n"
@@ -228,6 +260,10 @@ int main(int argc, char *argv[]) {
                     "  \"backend\": \"%s\",\n"
                     "  \"gpu_device\": \"%s\",\n"
                     "  \"file\": \"%s\",\n"
+                    "  \"window_visible\": %s,\n"
+                    "  \"window_exposed\": %s,\n"
+                    "  \"visibility_changes\": %d,\n"
+                    "  \"interrupted\": %s,\n"
                     "  \"worker_count_max\": %d,\n"
                     "  \"worker_count_nav\": %d,\n"
                     "  \"tile_size\": %d,\n"
@@ -240,11 +276,13 @@ int main(int argc, char *argv[]) {
                     "  \"screen_hz\": %.1f,\n"
                     "  \"target_frame_ms\": %.2f,\n"
                     "  \"zoom_achieved_hz\": %.1f,\n"
+                    "  \"zoom_actual_fps\": %.1f,\n"
                     "  \"zoom_frame_ms_p50\": %.2f,\n"
                     "  \"zoom_frame_ms_p95\": %.2f,\n"
                     "  \"zoom_frame_ms_p99\": %.2f,\n"
                     "  \"zoom_frame_ms_max\": %.2f,\n"
                     "  \"pan_achieved_hz\": %.1f,\n"
+                    "  \"pan_actual_fps\": %.1f,\n"
                     "  \"pan_frame_ms_p50\": %.2f,\n"
                     "  \"pan_frame_ms_p95\": %.2f,\n"
                     "  \"pan_frame_ms_p99\": %.2f,\n"
@@ -264,11 +302,6 @@ int main(int argc, char *argv[]) {
                     "  \"overdraw_avg\": %.3f,\n"
                     "  \"post_base_upload_mb\": %.2f,\n"
                     "  \"post_base_upload_count\": %lld,\n"
-                    "  \"gpu_base_mb\": %.2f,\n"
-                    "  \"gpu_tiles_mb\": %.2f,\n"
-                    "  \"gpu_budget_mb\": %d,\n"
-                    "  \"gpu_tiles\": %llu,\n"
-                    "  \"evictions\": %llu,\n"
                     "  \"useful_cpu_ms\": %.1f,\n"
                     "  \"stale_cached_cpu_ms\": %.1f,\n"
                     "  \"wasted_cpu_ms\": %.1f,\n"
@@ -278,38 +311,73 @@ int main(int argc, char *argv[]) {
                     "  \"skipped_stale_jobs\": %llu,\n"
                     "  \"jobs_dedup_pending\": %llu,\n"
                     "  \"jobs_dedup_inflight\": %llu,\n"
-                    "  \"tile_reuse_pct\": %.2f,\n"
                     "  \"avg_cpu_util_pct_1core\": %.1f,\n"
                     "  \"total_wall_ms\": %.1f,\n"
                     "  \"total_cpu_user_ms\": %.1f,\n"
                     "  \"total_cpu_sys_ms\": %.1f,\n"
                     "  \"total_cpu_ms\": %.1f,\n"
-                    "  \"rss_mb\": %.1f,\n"
+                    "  \"tile_lifetime\": {\n"
+                    "    \"unique_uploaded\": %llu,\n"
+                    "    \"unique_displayed\": %llu,\n"
+                    "    \"unique_never_displayed\": %llu,\n"
+                    "    \"unique_reused_2plus\": %llu,\n"
+                    "    \"unique_reuse_pct\": %.2f,\n"
+                    "    \"stale_uploaded\": %llu,\n"
+                    "    \"stale_displayed\": %llu,\n"
+                    "    \"stale_reused_cross_level\": %llu,\n"
+                    "    \"stale_never_displayed\": %llu,\n"
+                    "    \"avg_complete_to_display_ms\": %.2f\n"
+                    "  },\n"
+                    "  \"resolution_quality\": {\n"
+                    "    \"viewport_pct_100plus\": %.1f,\n"
+                    "    \"viewport_pct_75_100\": %.1f,\n"
+                    "    \"viewport_pct_50_75\": %.1f,\n"
+                    "    \"viewport_pct_25_50\": %.1f,\n"
+                    "    \"viewport_pct_below25\": %.1f,\n"
+                    "    \"focal_pct_100plus\": %.1f,\n"
+                    "    \"focal_pct_75_100\": %.1f,\n"
+                    "    \"focal_pct_50_75\": %.1f,\n"
+                    "    \"focal_pct_25_50\": %.1f,\n"
+                    "    \"focal_pct_below25\": %.1f,\n"
+                    "    \"focal_regressions\": %llu\n"
+                    "  },\n"
+                    "  \"memory_breakdown\": {\n"
+                    "    \"mupdf_store_budget_mb\": %.1f,\n"
+                    "    \"cpu_tile_cache_mb\": %.2f,\n"
+                    "    \"cpu_tile_budget_mb\": %.1f,\n"
+                    "    \"gpu_base_mb\": %.2f,\n"
+                    "    \"gpu_tiles_mb\": %.2f,\n"
+                    "    \"gpu_budget_mb\": %d,\n"
+                    "    \"gpu_tiles\": %llu,\n"
+                    "    \"evictions\": %llu,\n"
+                    "    \"dlist_cache_count\": %d,\n"
+                    "    \"stext_cache_count\": %d,\n"
+                    "    \"rss_mb\": %.1f\n"
+                    "  },\n"
                     "  \"pass_zero_blank\": %s,\n"
                     "  \"sharp_final\": %s\n"
                     "}\n",
-                    suspendTestMode ? "suspend_render_10s" : "center_anchored_pyramid",
+                    modeStr,
                     FOLVO_GIT_COMMIT, FOLVO_RPM_RELEASE, FOLVO_BUILD_ID,
                     api.toUtf8().constData(),
                     pdf->gpuDevice().toUtf8().constData(),
                     startupFile.toUtf8().constData(),
+                    win->isVisible() ? "true" : "false",
+                    win->isExposed() ? "true" : "false",
+                    st->visibilityChanges,
+                    st->interruptedByUnexpose ? "true" : "false",
                     wMax, wNav, pdf->tileSize(),
                     pdf->width(), pdf->height(),
                     st->anchorPtX, st->anchorPtY, st->fitZoom, st->maxAnchorDriftPx,
                     screenHz, 1000.0 / screenHz,
-                    zP50 > 0.0 ? 1000.0 / zP50 : 0.0, zP50, zP95, zP99, zMax,
-                    pP50 > 0.0 ? 1000.0 / pP50 : 0.0, pP50, pP95, pP99, pMax,
+                    zP50 > 0.0 ? 1000.0 / zP50 : 0.0, zActualFps, zP50, zP95, zP99, zMax,
+                    pP50 > 0.0 ? 1000.0 / pP50 : 0.0, pActualFps, pP50, pP95, pP99, pMax,
                     percentile(st->cameraMs, 0.50), percentile(st->syncMs, 0.50),
                     st->firstVisibleMs, st->baseReadyMs, st->finalSettleMs,
                     st->minValidCovPct, avgValid, missingPct,
                     st->blankFrames, st->partialFrames,
                     avgNative, avgFallback, avgOd,
                     postUpBytes / (1024.0 * 1024.0), static_cast<long long>(postUpCount),
-                    pdf->baseUsedBytes() / (1024.0 * 1024.0),
-                    pdf->gpuUsedBytes() / (1024.0 * 1024.0),
-                    pdf->gpuBudgetMB(),
-                    static_cast<unsigned long long>(pdf->gpuTileCount()),
-                    static_cast<unsigned long long>(pdf->evictionsTotal()),
                     pc.useful_cpu_us / 1000.0,
                     pc.stale_cached_cpu_us / 1000.0,
                     pc.wasted_cpu_us / 1000.0,
@@ -319,8 +387,33 @@ int main(int argc, char *argv[]) {
                     static_cast<unsigned long long>(pc.jobs_skipped_stale),
                     static_cast<unsigned long long>(pc.jobs_dedup_pending),
                     static_cast<unsigned long long>(pc.jobs_dedup_inflight),
-                    tileReusePct, avgCpuPct,
-                    wallMs, userMs, sysMs, totalCpuMs,
+                    avgCpuPct, wallMs, userMs, sysMs, totalCpuMs,
+                    static_cast<unsigned long long>(lt.uniqueUploaded),
+                    static_cast<unsigned long long>(lt.uniqueDisplayed),
+                    static_cast<unsigned long long>(lt.uniqueNeverDisplayed),
+                    static_cast<unsigned long long>(lt.uniqueReused2Plus),
+                    uniqueReusePct,
+                    static_cast<unsigned long long>(lt.staleUploaded),
+                    static_cast<unsigned long long>(lt.staleDisplayed),
+                    static_cast<unsigned long long>(lt.staleReusedCrossLevel),
+                    static_cast<unsigned long long>(lt.staleNeverDisplayed),
+                    avgC2D,
+                    100.0 * rq.vp100Plus / rqDen, 100.0 * rq.vp75_100 / rqDen,
+                    100.0 * rq.vp50_75 / rqDen, 100.0 * rq.vp25_50 / rqDen,
+                    100.0 * rq.vpBelow25 / rqDen,
+                    100.0 * rq.focal100Plus / rqDen, 100.0 * rq.focal75_100 / rqDen,
+                    100.0 * rq.focal50_75 / rqDen, 100.0 * rq.focal25_50 / rqDen,
+                    100.0 * rq.focalBelow25 / rqDen,
+                    static_cast<unsigned long long>(rq.focalRegressions),
+                    pdf->mupdfStoreBudgetBytes() / (1024.0 * 1024.0),
+                    ps.tile_cache_bytes / (1024.0 * 1024.0),
+                    ps.tile_cache_budget / (1024.0 * 1024.0),
+                    pdf->baseUsedBytes() / (1024.0 * 1024.0),
+                    pdf->gpuUsedBytes() / (1024.0 * 1024.0),
+                    pdf->gpuBudgetMB(),
+                    static_cast<unsigned long long>(pdf->gpuTileCount()),
+                    static_cast<unsigned long long>(pdf->evictionsTotal()),
+                    ps.dlist_cache_count, ps.stext_cache_count,
                     ps.rss_bytes / (1024.0 * 1024.0),
                     (st->blankFrames == 0 && st->partialFrames == 0 && st->minValidCovPct >= 99.99) ? "true" : "false",
                     pdf->isCurrentViewSharp() ? "true" : "false");
@@ -328,7 +421,6 @@ int main(int argc, char *argv[]) {
                 QCoreApplication::exit(0);
             };
 
-            /* Center-anchored zoom stops: Fit -> 100 -> 200 -> 400 -> 800 -> 1600 -> 3200 -> back to Fit */
             const std::vector<double> zoomStops = {
                 -1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 16.0, 8.0, 4.0, 2.0, 1.0, -1.0
             };
@@ -336,7 +428,7 @@ int main(int argc, char *argv[]) {
                 {1.0, "shot_100.png"}, {4.0, "shot_400.png"}, {16.0, "shot_1600.png"}, {32.0, "shot_3200.png"}
             };
 
-            auto advanceStep = [st, pdf, driver, printReport, maybeSaveShot, suspendTestMode, zoomStops, shotStops]() {
+            auto advanceStep = [st, pdf, driver, printReport, maybeSaveShot, suspendTestMode, soak120Mode, zoomStops, shotStops]() {
                 const double elapsed = st->phaseTimer.nsecsElapsed() / 1e6;
 
                 if (st->phase == BenchState::WaitBase) {
@@ -351,6 +443,7 @@ int main(int argc, char *argv[]) {
                         st->fitZoom = pdf->zoom();
                         pdf->setZoomAnchoredToPagePoint(0, static_cast<float>(st->fitZoom),
                                                         st->anchorPtX, st->anchorPtY);
+                        pdf->resetResQualityStats();
                         st->postBaseUpBytesStart = pdf->uploadBytesTotal();
                         st->postBaseUpCountStart = pdf->uploadCountTotal();
                         maybeSaveShot(QStringLiteral("shot_fit.png"));
@@ -362,11 +455,30 @@ int main(int argc, char *argv[]) {
                         pdf->update();
                     }
                 } else if (st->phase == BenchState::RunSeq) {
-                    const double totalDur = suspendTestMode ? 10000.0 : 8000.0;
+                    const double totalDur = soak120Mode ? 120000.0 : (suspendTestMode ? 10000.0 : 8000.0);
                     const double t = std::clamp(elapsed / totalDur, 0.0, 1.0);
                     float targetZ = static_cast<float>(st->fitZoom);
-                    if (suspendTestMode) {
-                        /* 10s suspended-render stress: 100%->3200%, zoom out, reversals, aggressive diagonal pan */
+                    if (soak120Mode) {
+                        const int sec = static_cast<int>(elapsed / 1000.0);
+                        if (sec % 10 == 0 && sec != st->lastSoakSampleSec) {
+                            st->lastSoakSampleSec = sec;
+                            fv_perf_stats ps{};
+                            pdf->getDocStats(&ps);
+                            std::fprintf(stderr, "SOAK t=%3ds | rss=%.1fMB | gpu_tiles=%.1fMB (%llu) | gpu_base=%.1fMB | cpu_cache=%.1fMB | evict=%llu\n",
+                                         sec, ps.rss_bytes / (1024.0 * 1024.0),
+                                         pdf->gpuUsedBytes() / (1024.0 * 1024.0),
+                                         static_cast<unsigned long long>(pdf->gpuTileCount()),
+                                         pdf->baseUsedBytes() / (1024.0 * 1024.0),
+                                         ps.tile_cache_bytes / (1024.0 * 1024.0),
+                                         static_cast<unsigned long long>(pdf->evictionsTotal()));
+                        }
+                        targetZ = static_cast<float>(1.0 + 7.0 * (0.5 + 0.5 * std::sin(t * 6.28318 * 8.0)));
+                        pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
+                        double mx = 0.0, my = 0.0;
+                        pdf->getScrollBounds(&mx, &my);
+                        pdf->scrollToAbs(mx * (0.5 + 0.5 * std::cos(t * 6.28318 * 12.0)),
+                                         my * (0.5 + 0.5 * std::sin(t * 6.28318 * 9.0)));
+                    } else if (suspendTestMode) {
                         if (t < 0.35) {
                             targetZ = static_cast<float>(1.0 * std::pow(32.0, t / 0.35));
                             pdf->setZoomAnchoredToPagePoint(0, targetZ, st->anchorPtX, st->anchorPtY);
@@ -382,7 +494,6 @@ int main(int argc, char *argv[]) {
                                              my * (0.5 + 0.5 * std::sin(t * 19.0)));
                         }
                     } else {
-                        /* Smooth center-anchored interpolation across exact stops */
                         const double pos = t * static_cast<double>(zoomStops.size() - 1);
                         const size_t i0 = std::min(zoomStops.size() - 2, static_cast<size_t>(pos));
                         const double frac = pos - static_cast<double>(i0);
@@ -403,6 +514,7 @@ int main(int argc, char *argv[]) {
                     }
 
                     if (elapsed >= totalDur) {
+                        st->zoomWallMs = elapsed;
                         st->phase = BenchState::HighMagPan;
                         st->step = 0;
                         st->phaseTimer.restart();
@@ -422,6 +534,7 @@ int main(int argc, char *argv[]) {
                     if (st->step == 10) maybeSaveShot(QStringLiteral("shot_pan_400.png"));
                     st->step++;
                     if (elapsed >= panDur) {
+                        st->panWallMs = elapsed;
                         st->phase = BenchState::FinalSettle;
                         st->phaseTimer.restart();
                         if (suspendTestMode) pdf->setHighResSuspended(false);
@@ -440,7 +553,8 @@ int main(int argc, char *argv[]) {
                 }
             };
 
-            QObject::connect(win, &QQuickWindow::frameSwapped, pdf, [st, pdf, advanceStep]() {
+            QObject::connect(win, &QQuickWindow::frameSwapped, pdf, [st, win, pdf, advanceStep]() {
+                if (win->isExposed()) st->everExposed = true;
                 const double dt = st->frameTimer.nsecsElapsed() / 1e6;
                 st->frameTimer.restart();
                 if (st->phase == BenchState::RunSeq || st->phase == BenchState::HighMagPan) {

@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QImage>
 #include <QMatrix4x4>
+#include <QMutex>
 #include <QPointF>
 #include <QQuickItem>
 #include <QSGTexture>
@@ -142,9 +143,41 @@ public:
     uint64_t frameCount() const { return m_frameCount.load(); }
     uint64_t cacheHitsTotal() const { return m_gpuHitsTotal.load(); }
     QString gpuDevice() const { return m_gpuDevice; }
+    struct TileLifetimeStats {
+        uint64_t uniqueUploaded = 0;
+        uint64_t uniqueDisplayed = 0;
+        uint64_t uniqueNeverDisplayed = 0;
+        uint64_t uniqueReused2Plus = 0;
+        uint64_t staleUploaded = 0;
+        uint64_t staleDisplayed = 0;
+        uint64_t staleReusedCrossLevel = 0;
+        uint64_t staleNeverDisplayed = 0;
+        double sumCompleteToDisplayMs = 0.0;
+        uint64_t completeToDisplaySamples = 0;
+    };
+
+    struct ResQualityStats {
+        uint64_t samples = 0;
+        uint64_t vp100Plus = 0;
+        uint64_t vp75_100 = 0;
+        uint64_t vp50_75 = 0;
+        uint64_t vp25_50 = 0;
+        uint64_t vpBelow25 = 0;
+        uint64_t focal100Plus = 0;
+        uint64_t focal75_100 = 0;
+        uint64_t focal50_75 = 0;
+        uint64_t focal25_50 = 0;
+        uint64_t focalBelow25 = 0;
+        uint64_t focalRegressions = 0;
+    };
+
     void getWorkerCaps(int *outMax, int *outNav, int *outCur) const;
     void getEfficiencyStats(uint64_t *usefulUs, uint64_t *wastedUs, uint64_t *skippedStale) const;
     void getPerfCounters(fv_render_perf_counters *out) const;
+    TileLifetimeStats getTileLifetimeStats() const;
+    ResQualityStats getResQualityStats() const;
+    void resetResQualityStats();
+    size_t mupdfStoreBudgetBytes() const { return m_cfg.mupdf_store_bytes; }
     void setNavMode(bool navigating);
     void setHighResSuspended(bool suspended);
     bool isHighResSuspended() const { return m_highResSuspended.load(); }
@@ -204,6 +237,13 @@ private:
         bool dark = false;
         uint64_t lastUsedTick = 0;
         bool usedThisFrame = false;
+        uint64_t uploadTimeNs = 0;
+        uint64_t firstDisplayNs = 0;
+        uint64_t displayCount = 0;
+        int firstDisplayedLevel = -999;
+        bool wasStaleAtUpload = false;
+        bool everDisplayed = false;
+        bool everReusedCrossLevel = false;
     };
 
     struct BaseEntry {
@@ -296,6 +336,13 @@ private:
     std::atomic<bool> m_baseReady{false};
     QString m_activeBackend = QStringLiteral("auto");
     QString m_gpuDevice = QStringLiteral("unknown");
+
+    mutable QMutex m_statsMu;
+    TileLifetimeStats m_lifetime;
+    ResQualityStats m_resQuality;
+    double m_lastFocalEffRatio = 0.0;
+    int m_lastFocalLevel = -999;
+    void markTileDisplayed(GpuTileEntry &e, int viewLevel, uint64_t nowNs);
 
     uint64_t m_viewGen = 0;
     uint64_t m_lastSubmitKey = 0;

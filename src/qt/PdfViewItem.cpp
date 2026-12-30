@@ -299,6 +299,78 @@ void PdfViewItem::getPerfCounters(fv_render_perf_counters *out) const {
     fv_render_get_perf_counters(m_doc, out);
 }
 
+static uint64_t steadyNowNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+static QString queryVulkanDeviceName() {
+    FILE *fp = popen("vulkaninfo --summary 2>/dev/null", "r");
+    if (!fp) return QStringLiteral("Vulkan RHI (vulkaninfo unavailable)");
+    char buf[512];
+    QString found;
+    while (fgets(buf, sizeof(buf), fp)) {
+        const QString line = QString::fromUtf8(buf).trimmed();
+        if (line.startsWith(QStringLiteral("deviceName"))) {
+            const int eq = line.indexOf('=');
+            if (eq >= 0) {
+                found = line.mid(eq + 1).trimmed();
+                if (!found.isEmpty()) break;
+            }
+        }
+    }
+    pclose(fp);
+    return found.isEmpty() ? QStringLiteral("Vulkan RHI (deviceName unavailable)") : found;
+}
+
+void PdfViewItem::markTileDisplayed(GpuTileEntry &e, int viewLevel, uint64_t nowNs) {
+    QMutexLocker lk(&m_statsMu);
+    if (!e.everDisplayed) {
+        e.everDisplayed = true;
+        e.firstDisplayNs = nowNs;
+        e.firstDisplayedLevel = viewLevel;
+        m_lifetime.uniqueDisplayed++;
+        if (e.wasStaleAtUpload) m_lifetime.staleDisplayed++;
+        if (e.uploadTimeNs > 0 && nowNs >= e.uploadTimeNs) {
+            m_lifetime.sumCompleteToDisplayMs += (nowNs - e.uploadTimeNs) / 1e6;
+            m_lifetime.completeToDisplaySamples++;
+        }
+    } else {
+        if (e.displayCount == 1) m_lifetime.uniqueReused2Plus++;
+        if (!e.everReusedCrossLevel && e.firstDisplayedLevel != -999 && e.firstDisplayedLevel != viewLevel) {
+            e.everReusedCrossLevel = true;
+            if (e.wasStaleAtUpload) m_lifetime.staleReusedCrossLevel++;
+        }
+    }
+    e.displayCount++;
+}
+
+PdfViewItem::TileLifetimeStats PdfViewItem::getTileLifetimeStats() const {
+    QMutexLocker lk(&m_statsMu);
+    TileLifetimeStats s = m_lifetime;
+    /* Include currently resident never-displayed tiles in the snapshot */
+    for (auto it = m_gpuPool.constBegin(); it != m_gpuPool.constEnd(); ++it) {
+        if (!it.value().everDisplayed) {
+            s.uniqueNeverDisplayed++;
+            if (it.value().wasStaleAtUpload) s.staleNeverDisplayed++;
+        }
+    }
+    return s;
+}
+
+PdfViewItem::ResQualityStats PdfViewItem::getResQualityStats() const {
+    QMutexLocker lk(&m_statsMu);
+    return m_resQuality;
+}
+
+void PdfViewItem::resetResQualityStats() {
+    QMutexLocker lk(&m_statsMu);
+    m_resQuality = ResQualityStats{};
+    m_lastFocalEffRatio = 0.0;
+    m_lastFocalLevel = -999;
+}
+
 void PdfViewItem::setNavMode(bool navigating) {
     if (m_doc) fv_render_set_nav_mode(m_doc, navigating);
 }
@@ -467,6 +539,11 @@ void PdfViewItem::evictGpuPoolIfNeeded(size_t budgetBytes) {
         if (used <= budgetBytes) break;
         auto it = m_gpuPool.find(c.key);
         if (it == m_gpuPool.end()) continue;
+        if (!it.value().everDisplayed) {
+            QMutexLocker lk(&m_statsMu);
+            m_lifetime.uniqueNeverDisplayed++;
+            if (it.value().wasStaleAtUpload) m_lifetime.staleNeverDisplayed++;
+        }
         used -= std::min<uint64_t>(used, it.value().gpuBytes);
         delete it.value().texture;
         m_gpuPool.erase(it);
@@ -1077,7 +1154,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     }
                 }
             } else if (m_activeBackend == QStringLiteral("Vulkan")) {
-                m_gpuDevice = QStringLiteral("Vulkan RHI (use vulkaninfo for physical device name)");
+                m_gpuDevice = queryVulkanDeviceName();
             } else if (m_activeBackend == QStringLiteral("Software")) {
                 m_gpuDevice = QStringLiteral("Qt Quick 2D Software Renderer");
             }
@@ -1250,6 +1327,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             vtx0, vty0, vtx1, vty1);
         if (pn.nodesValid && pn.lastNodeKey == nodeKey && pn.lastHasBase == hasBase &&
             (pn.lastAllExact || suspended)) {
+        const uint64_t nowNs = steadyNowNs();
             bool allStillResident = true;
             for (const auto &pk : pn.pinnedKeys) {
                 auto pit = m_gpuPool.find(pk);
@@ -1257,6 +1335,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     pit.value().usedThisFrame = true;
                     pit.value().lastUsedTick = tick;
                     m_gpuHitsTotal.fetch_add(1);
+                    markTileDisplayed(pit.value(), pyrLevel, nowNs);
                 } else {
                     allStillResident = false;
                     break;
@@ -1274,19 +1353,27 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         SceneRoot::clearChildren(pn.fallbackLayer);
         pn.pinnedKeys.clear();
 
-        /* ── PHASE 2: Sparse sqrt(2) pyramid fallback layering (coarsest -> finest) ──
-         * Strict zero-overdraw clipping is intentionally disabled so NO hole can hide. */
-        QVector<int> fallbackLevels;
+        /* ── PRIORITY 2: Select best compatible cached pyramid level (ZERO extra renders) ──
+         * Prefer closest higher-res level (crisp downscale on zoom-out), else finest lower-res. */
+        int bestFallbackLevel = -999;
+        int bestHiLevel = 9999;
+        int bestLoLevel = -9999;
         for (auto it = m_gpuPool.constBegin(); it != m_gpuPool.constEnd(); ++it) {
             const auto &e = it.value();
             if (e.page != p || e.rotation != m_rotation || e.contentRev != m_layerRev ||
-                e.dark != m_darkMode || !e.texture || e.level >= pyrLevel) continue;
-            if (!fallbackLevels.contains(e.level)) fallbackLevels.push_back(e.level);
+                e.dark != m_darkMode || !e.texture || e.level == pyrLevel) continue;
+            if (e.level > pyrLevel && e.level < bestHiLevel) bestHiLevel = e.level;
+            else if (e.level < pyrLevel && e.level > bestLoLevel) bestLoLevel = e.level;
         }
-        std::sort(fallbackLevels.begin(), fallbackLevels.end());
-        if (fallbackLevels.size() > 1) {
-            fallbackLevels = fallbackLevels.mid(fallbackLevels.size() - 1);
-        }
+        if (bestHiLevel < 9999) bestFallbackLevel = bestHiLevel;
+        else if (bestLoLevel > -9999) bestFallbackLevel = bestLoLevel;
+
+        QVector<int> fallbackLevels;
+        if (bestFallbackLevel != -999) fallbackLevels.push_back(bestFallbackLevel);
+        const uint64_t fbNowNs = steadyNowNs();
+        double bestFallbackEffScale = (hasBase && bit.value().width > 0 && ptW > 1.0)
+                                          ? (static_cast<double>(bit.value().width) / ptW)
+                                          : 0.0;
         for (int fl : fallbackLevels) {
             const float fScale = pyramidScaleForLevel(fl);
             const int fScaleQ = quantizeScale(fScale);
@@ -1304,6 +1391,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     auto &fe = fit.value();
                     fe.usedThisFrame = true;
                     fe.lastUsedTick = tick;
+                    markTileDisplayed(fe, pyrLevel, fbNowNs);
+                    if (fe.scale > bestFallbackEffScale) bestFallbackEffScale = fe.scale;
                     const double dxPt = (ftx * ts) / static_cast<double>(fe.scale);
                     const double dyPt = (fty * ts) / static_cast<double>(fe.scale);
                     const double dwPt = fe.width / static_cast<double>(fe.scale);
@@ -1362,6 +1451,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                             QSGTexture *tex = uploadTileToGpu(buf, m_darkMode, &bytes, &w, &h);
                             fv_tile_unref(buf);
                             if (tex) {
+                                const uint64_t upNs = steadyNowNs();
+                                const bool staleUp = (std::fabs(pyrScale - m_zoom) / std::max(0.01f, m_zoom) > 0.15f);
                                 GpuTileEntry e;
                                 e.texture = tex;
                                 e.gpuBytes = bytes;
@@ -1377,7 +1468,14 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                                 e.dark = m_darkMode;
                                 e.lastUsedTick = tick;
                                 e.usedThisFrame = true;
+                                e.uploadTimeNs = upNs;
+                                e.wasStaleAtUpload = staleUp;
                                 it = m_gpuPool.insert(key, e);
+                                {
+                                    QMutexLocker lk(&m_statsMu);
+                                    m_lifetime.uniqueUploaded++;
+                                    if (staleUp) m_lifetime.staleUploaded++;
+                                }
                                 m_gpuUsedBytes.fetch_add(bytes);
                                 m_gpuTileCount.store(static_cast<uint64_t>(m_gpuPool.size()));
                             }
@@ -1386,7 +1484,8 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                 }
 
                 if (it != m_gpuPool.end() && it.value().texture) {
-                    const GpuTileEntry &e = it.value();
+                    GpuTileEntry &e = it.value();
+                    markTileDisplayed(e, pyrLevel, fbNowNs);
                     const double dxPt = (tx * ts) / static_cast<double>(e.scale);
                     const double dyPt = (ty * ts) / static_cast<double>(e.scale);
                     const double dwPt = e.width / static_cast<double>(e.scale);
@@ -1421,6 +1520,33 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             validCoveredArea += pageVisA;
         } else {
             validCoveredArea += std::min(pageVisA, pageNativeA);
+        }
+
+        /* Priority 2: Effective resolution ratio bands (whole viewport + central 40% focal region) */
+        if (pageVisA > 1.0 && m_zoom > 0.001f) {
+            const double nativeFrac = std::min(1.0, pageNativeA / pageVisA);
+            const double effVpScale = (nativeFrac >= 0.99) ? pyrScale
+                                      : (nativeFrac * pyrScale + (1.0 - nativeFrac) * bestFallbackEffScale);
+            const double vpRatio = effVpScale / m_zoom;
+            const double fRatio = (!anyMissing || nativeFrac >= 0.50) ? (pyrScale / m_zoom) : (bestFallbackEffScale / m_zoom);
+            auto bumpBand = [](double r, uint64_t &b100, uint64_t &b75, uint64_t &b50, uint64_t &b25, uint64_t &bLo) {
+                if (r >= 0.99) b100++;
+                else if (r >= 0.75) b75++;
+                else if (r >= 0.50) b50++;
+                else if (r >= 0.25) b25++;
+                else bLo++;
+            };
+            QMutexLocker lk(&m_statsMu);
+            m_resQuality.samples++;
+            bumpBand(vpRatio, m_resQuality.vp100Plus, m_resQuality.vp75_100,
+                     m_resQuality.vp50_75, m_resQuality.vp25_50, m_resQuality.vpBelow25);
+            bumpBand(fRatio, m_resQuality.focal100Plus, m_resQuality.focal75_100,
+                     m_resQuality.focal50_75, m_resQuality.focal25_50, m_resQuality.focalBelow25);
+            if (m_lastFocalLevel == pyrLevel && m_lastFocalEffRatio > 0.0 && fRatio + 0.05 < m_lastFocalEffRatio) {
+                m_resQuality.focalRegressions++;
+            }
+            m_lastFocalEffRatio = fRatio;
+            m_lastFocalLevel = pyrLevel;
         }
 
         /* Search highlight overlays */
