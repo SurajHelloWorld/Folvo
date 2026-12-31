@@ -323,6 +323,8 @@ private:
     QHash<TileKey, GpuTileEntry> m_gpuPool;
     /* Fast per-page index of resident pyramid levels (avoids scanning full m_gpuPool) */
     QHash<int, QVector<int>> m_pageLevels;
+    /* Fast per-(page, level) index of actually resident tile coords (avoids empty-grid scans) */
+    QHash<uint64_t, QVector<QPoint>> m_levelTiles;
     int m_gpuBudgetMB = 256;
     std::atomic<bool> m_clearGpuPending{false};
     std::atomic<bool> m_highResSuspended{false};

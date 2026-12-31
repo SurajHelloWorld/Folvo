@@ -244,6 +244,7 @@ void PdfViewItem::clearGpuPoolImmediate() {
     }
     m_gpuPool.clear();
     m_pageLevels.clear();
+    m_levelTiles.clear();
     m_gpuUsedBytes.store(0);
     m_gpuTileCount.store(0);
 
@@ -571,6 +572,15 @@ void PdfViewItem::evictGpuPoolIfNeeded(size_t budgetBytes) {
             if (it.value().wasStaleAtUpload) m_lifetime.staleNeverDisplayed++;
         }
         used -= std::min<uint64_t>(used, it.value().gpuBytes);
+        {
+            const uint64_t lkey = (static_cast<uint64_t>(static_cast<uint32_t>(it.value().page)) << 32) |
+                                  static_cast<uint32_t>(it.value().level + 16);
+            auto lt = m_levelTiles.find(lkey);
+            if (lt != m_levelTiles.end()) {
+                lt.value().removeOne(QPoint(it.value().tx, it.value().ty));
+                if (lt.value().isEmpty()) m_levelTiles.erase(lt);
+            }
+        }
         delete it.value().texture;
         m_gpuPool.erase(it);
         m_evictionsTotal.fetch_add(1);
@@ -1455,6 +1465,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         double focWeightedArea = 0.0;
         QSet<TileKey> appendedFallbacks;
 
+        int wMaxCap = 2, wNavCap = 1, wCurCap = 1;
+        getWorkerCaps(&wMaxCap, &wNavCap, &wCurCap);
+        const int curQueueDepth = inMotion ? pendingQueueDepth() : 0;
+        const int motionQueueLimit = std::max(2, wMaxCap * 2);
+
         auto findBestFallbackForCell = [&](double rx0, double ry0, double rx1, double ry1,
                                            double *outCellScale, bool appendNodes) {
             double bestCellS = baseEffScale;
@@ -1468,46 +1483,65 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                 const int fx1 = std::clamp(static_cast<int>(std::floor((rx1 - 0.001) * fScale / ts)), 0, ftxN - 1);
                 const int fy0 = std::clamp(static_cast<int>(std::floor(ry0 * fScale / ts)), 0, ftyN - 1);
                 const int fy1 = std::clamp(static_cast<int>(std::floor((ry1 - 0.001) * fScale / ts)), 0, ftyN - 1);
+                const int64_t totalNeeded = static_cast<int64_t>(fx1 - fx0 + 1) * static_cast<int64_t>(fy1 - fy0 + 1);
                 int hitCount = 0;
-                int totalNeeded = (fx1 - fx0 + 1) * (fy1 - fy0 + 1);
-                for (int fty = fy0; fty <= fy1; ++fty) {
-                    for (int ftx = fx0; ftx <= fx1; ++ftx) {
-                        fallbackLookupsThisFrame++;
-                        TileKey fkey{p, m_rotation, fScaleQ, ftx, fty, m_layerRev, m_darkMode};
-                        auto fit = m_gpuPool.find(fkey);
-                        if (fit == m_gpuPool.end() || !fit.value().texture) continue;
-                        hitCount++;
-                        auto &fe = fit.value();
-                        if (!foundAny || fe.scale > bestCellS) bestCellS = fe.scale;
-                        foundAny = true;
-                        if (appendNodes) {
-                            fe.usedThisFrame = true;
-                            fe.lastUsedTick = tick;
-                            markTileDisplayed(fe, pyrLevel, fbNowNs);
-                            if (!appendedFallbacks.contains(fkey)) {
-                                appendedFallbacks.insert(fkey);
-                                const double dxPt = (ftx * ts) / static_cast<double>(fe.scale);
-                                const double dyPt = (fty * ts) / static_cast<double>(fe.scale);
-                                const double dwPt = fe.width / static_cast<double>(fe.scale);
-                                const double dhPt = fe.height / static_cast<double>(fe.scale);
-                                auto *node = new QSGSimpleTextureNode();
-                                node->setTexture(fe.texture);
-                                node->setOwnsTexture(false);
-                                node->setFiltering(QSGTexture::Linear);
-                                node->setRect(QRectF(dxPt, dyPt, dwPt, dhPt));
-                                pn.fallbackLayer->appendChildNode(node);
-                                pn.pinnedKeys.push_back(fkey);
-                                const double ix0 = std::max(vx0Pt, dxPt);
-                                const double ix1 = std::min(vx1Pt, dxPt + dwPt);
-                                const double iy0 = std::max(vy0Pt, dyPt);
-                                const double iy1 = std::min(vy1Pt, dyPt + dhPt);
-                                if (ix1 > ix0 && iy1 > iy0) texturedArea += (ix1 - ix0) * (iy1 - iy0);
-                            }
+
+                auto handleFallbackTile = [&](int ftx, int fty) {
+                    fallbackLookupsThisFrame++;
+                    TileKey fkey{p, m_rotation, fScaleQ, ftx, fty, m_layerRev, m_darkMode};
+                    auto fit = m_gpuPool.find(fkey);
+                    if (fit == m_gpuPool.end() || !fit.value().texture) return;
+                    hitCount++;
+                    auto &fe = fit.value();
+                    if (!foundAny || fe.scale > bestCellS) bestCellS = fe.scale;
+                    foundAny = true;
+                    if (appendNodes) {
+                        fe.usedThisFrame = true;
+                        fe.lastUsedTick = tick;
+                        markTileDisplayed(fe, pyrLevel, fbNowNs);
+                        if (!appendedFallbacks.contains(fkey)) {
+                            appendedFallbacks.insert(fkey);
+                            const double dxPt = (ftx * ts) / static_cast<double>(fe.scale);
+                            const double dyPt = (fty * ts) / static_cast<double>(fe.scale);
+                            const double dwPt = fe.width / static_cast<double>(fe.scale);
+                            const double dhPt = fe.height / static_cast<double>(fe.scale);
+                            auto *node = new QSGSimpleTextureNode();
+                            node->setTexture(fe.texture);
+                            node->setOwnsTexture(false);
+                            node->setFiltering(QSGTexture::Linear);
+                            node->setRect(QRectF(dxPt, dyPt, dwPt, dhPt));
+                            pn.fallbackLayer->appendChildNode(node);
+                            pn.pinnedKeys.push_back(fkey);
+                            const double ix0 = std::max(vx0Pt, dxPt);
+                            const double ix1 = std::min(vx1Pt, dxPt + dwPt);
+                            const double iy0 = std::max(vy0Pt, dyPt);
+                            const double iy1 = std::min(vy1Pt, dyPt + dhPt);
+                            if (ix1 > ix0 && iy1 > iy0) texturedArea += (ix1 - ix0) * (iy1 - iy0);
+                        }
+                    }
+                };
+
+                const uint64_t lkey = (static_cast<uint64_t>(static_cast<uint32_t>(p)) << 32) |
+                                      static_cast<uint32_t>(fl + 16);
+                const auto ltit = m_levelTiles.constFind(lkey);
+                if (ltit != m_levelTiles.constEnd() && totalNeeded > 16 &&
+                    static_cast<int64_t>(ltit.value().size()) < totalNeeded) {
+                    /* Sparse resident-tile scan: O(cached tiles at level) instead of empty L10 grid! */
+                    for (const QPoint &pt : ltit.value()) {
+                        const int ftx = pt.x();
+                        const int fty = pt.y();
+                        if (ftx < fx0 || ftx > fx1 || fty < fy0 || fty > fy1) continue;
+                        handleFallbackTile(ftx, fty);
+                    }
+                } else {
+                    for (int fty = fy0; fty <= fy1; ++fty) {
+                        for (int ftx = fx0; ftx <= fx1; ++ftx) {
+                            handleFallbackTile(ftx, fty);
                         }
                     }
                 }
                 /* If this level fully covers the missing cell, stop walking coarser levels */
-                if (hitCount == totalNeeded && totalNeeded > 0) break;
+                if (totalNeeded > 0 && static_cast<int64_t>(hitCount) == totalNeeded) break;
             }
             if (outCellScale) *outCellScale = bestCellS;
         };
@@ -1545,9 +1579,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                         const double cellFbRatio = (m_zoom > 0.001f) ? (cellFbScale / m_zoom) : 0.0;
                         const bool severelyDegraded = (cellFbRatio < 0.35);
                         const bool nearNativeFb = (cellFbRatio >= 0.70);
-                        /* During fast motion, spend bounded queue slots on severely degraded cells first */
+                        /* During fast motion, apply queue backpressure so workers execute CURRENT camera tiles */
+                        const bool backpressureOk = !inMotion || (curQueueDepth + submittedThisFrame < motionQueueLimit);
                         const bool canQueue = !inMotion ||
-                                              (submittedThisFrame < kMaxRefinementPerMotionFrame &&
+                                              (backpressureOk &&
+                                               submittedThisFrame < kMaxRefinementPerMotionFrame &&
                                                (!nearNativeFb || submittedThisFrame == 0));
                         if (canQueue) {
                             const int deficitPenalty = severelyDegraded ? 0 : (nearNativeFb ? 10 : 4);
@@ -1585,6 +1621,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                                     it = m_gpuPool.insert(key, e);
                                     auto &lvlList = m_pageLevels[p];
                                     if (!lvlList.contains(pyrLevel)) lvlList.push_back(pyrLevel);
+                                    const uint64_t lkey = (static_cast<uint64_t>(static_cast<uint32_t>(p)) << 32) |
+                                                          static_cast<uint32_t>(pyrLevel + 16);
+                                    auto &tileCoords = m_levelTiles[lkey];
+                                    const QPoint coord(tx, ty);
+                                    if (!tileCoords.contains(coord)) tileCoords.push_back(coord);
                                     {
                                         QMutexLocker lk(&m_statsMu);
                                         m_lifetime.uniqueUploaded++;
@@ -1634,6 +1675,13 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             }
         }
 
+        /* Priority 2: Omit fully-occluded baseNode draw when 100% of visible page has GPU-ready exact tiles.
+         * m_basePool remains resident and protected; baseNode reattaches instantly if any tile is missing. */
+        if (hasBase && !anyMissing && pageNativeA >= pageVisA * 0.999) {
+            root->setBaseTexture(pn, nullptr, ptW, ptH);
+            texturedArea = std::max(0.0, texturedArea - pageVisA);
+        }
+
         m_lastFallbackLookups.store(fallbackLookupsThisFrame);
         m_lastFrameUploads.store(uploadsThisFrame);
 
@@ -1664,7 +1712,7 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                      m_resQuality.focal50_75, m_resQuality.focal25_50, m_resQuality.focalBelow25);
             if (m_lastFocalLevel == pyrLevel && m_lastFocalEffRatio > 0.0 && fRatio + 0.05 < m_lastFocalEffRatio) {
                 m_resQuality.focalRegressions++;
-                if (fScale + 0.02 < m_lastFocalEffScale) {
+                if (fScale < m_lastFocalEffScale * 0.97) {
                     m_resQuality.focalTrueRegressions++;
                 } else {
                     m_resQuality.focalNaturalZoomDrops++;

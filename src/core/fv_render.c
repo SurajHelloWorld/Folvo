@@ -513,7 +513,7 @@ uint64_t fv_render_begin_frame(fv_doc *doc) {
         int keep = 0;
         for (int i = 0; i < q->count; i++) {
             const fv_render_job *j = &q->items[i];
-            bool obsolete = (!j->is_preview && j->priority > 0 && j->priority < 20 && j->view_gen + 2 < new_gen);
+            bool obsolete = (!j->is_preview && j->priority > 0 && j->view_gen + 2 < new_gen);
             if (obsolete) {
                 atomic_fetch_add(&doc->skipped_stale_jobs, 1);
             } else {
