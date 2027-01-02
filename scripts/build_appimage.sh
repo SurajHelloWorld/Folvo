@@ -103,20 +103,19 @@ if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN/../lib' "$APPDIR/usr/bin/folvo" || true
 fi
 
-# Clean vector icon
-cat > "$APPDIR/folvo.svg" <<'SVG'
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect width="256" height="256" rx="52" fill="#172033"/>
-  <rect x="54" y="38" width="148" height="180" rx="18" fill="#ffffff"/>
-  <path d="M150 38l52 52h-36a16 16 0 0 1-16-16V38z" fill="#cbd5e1"/>
-  <rect x="78" y="106" width="84" height="16" rx="8" fill="#3b82f6"/>
-  <rect x="78" y="136" width="100" height="12" rx="6" fill="#94a3b8"/>
-  <rect x="78" y="160" width="90" height="12" rx="6" fill="#94a3b8"/>
-  <rect x="78" y="184" width="64" height="12" rx="6" fill="#22c55e"/>
-</svg>
-SVG
-cp "$APPDIR/folvo.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/folvo.svg"
-ln -sf folvo.svg "$APPDIR/.DirIcon"
+# Real Folvo PNG app icons (also fixes appimagetool .DirIcon validation)
+cp "$ROOT/assets/folvo-icon-256.png" "$APPDIR/folvo.png"
+ln -sf folvo.png "$APPDIR/.DirIcon"
+mkdir -p "$APPDIR/usr/share/icons/hicolor/48x48/apps" \
+         "$APPDIR/usr/share/icons/hicolor/64x64/apps" \
+         "$APPDIR/usr/share/icons/hicolor/128x128/apps" \
+         "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+         "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+cp "$ROOT/assets/folvo-icon-48.png"  "$APPDIR/usr/share/icons/hicolor/48x48/apps/folvo.png"
+cp "$ROOT/assets/folvo-icon-64.png"  "$APPDIR/usr/share/icons/hicolor/64x64/apps/folvo.png"
+cp "$ROOT/assets/folvo-icon-128.png" "$APPDIR/usr/share/icons/hicolor/128x128/apps/folvo.png"
+cp "$ROOT/assets/folvo-icon-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/folvo.png"
+cp "$ROOT/assets/folvo-icon.png"     "$APPDIR/usr/share/icons/hicolor/512x512/apps/folvo.png"
 
 # Desktop entry
 cat > "$APPDIR/folvo.desktop" <<'DESK'

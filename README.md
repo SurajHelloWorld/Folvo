@@ -1,14 +1,18 @@
-# Folvo
+<p align="center">
+  <img src="assets/folvo-banner.png" alt="Folvo" width="520" />
+</p>
 
-A fast, clean, minimal, neat PDF reader for Linux powered by **Folvo Core** (`libfolvo`).
+<p align="center">
+  A fast, clean, minimal PDF reader for Linux powered by <strong>Folvo Core</strong> (<code>libfolvo</code>).
+</p>
 
 | Component | Name |
 |---|---|
-| Application | **Folvo** (`folvo-gui`) |
+| Application | **Folvo** (`folvo-qt` primary Qt 6 Quick GPU frontend; `folvo-gui` legacy GTK4 fallback) |
 | Rendering engine | **Folvo Core** |
 | Library | **`libfolvo`** (`libfolvo.a`) |
 | CLI | **`folvo`** |
-| Repository | **`folvo`** |
+| Repository | **[Folvo](https://github.com/SurajHelloWorld/Folvo)** |
 
 ## Highlights
 

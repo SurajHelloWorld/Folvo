@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -101,6 +102,7 @@ int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Folvo"));
     app.setOrganizationName(QStringLiteral("Folvo"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/folvo.png")));
 
     qmlRegisterType<PdfViewItem>("Folvo", 1, 0, "FolvoPdfView");
 
