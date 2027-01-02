@@ -653,9 +653,22 @@ bool PdfViewItem::openFile(const QString &pathOrUrl, const QString &password) {
         if (warm) fv_tile_unref(warm);
     }
 
-    refreshOutline();
-    refreshLayers();
-    refreshAnnots();
+    const bool deferMeta = (qEnvironmentVariableIntValue("FOLVO_DEFER_METADATA") != 0 ||
+                            !qEnvironmentVariableIsSet("FOLVO_DEFER_METADATA"));
+    if (deferMeta) {
+        const QString openedPath = m_filePath;
+        QTimer::singleShot(0, this, [this, openedPath]() {
+            if (!m_doc || m_filePath != openedPath) return;
+            refreshOutline();
+            refreshLayers();
+            refreshAnnots();
+            emit documentChanged();
+        });
+    } else {
+        refreshOutline();
+        refreshLayers();
+        refreshAnnots();
+    }
     emit documentChanged();
     emit currentPageChanged();
     emit zoomChanged();
@@ -1322,8 +1335,13 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         BaseKey bkey{p, m_rotation, m_darkMode};
         auto bit = m_basePool.find(bkey);
         const bool needFast = (bit == m_basePool.end() || !bit.value().texture || bit.value().contentRev != m_layerRev);
+        static const bool s_reuseBaseAsSharp =
+            (!qEnvironmentVariableIsSet("FOLVO_REUSE_BASE_AS_SHARP") ||
+             qEnvironmentVariableIntValue("FOLVO_REUSE_BASE_AS_SHARP") != 0);
         const bool needHi = (bit != m_basePool.end() && bit.value().texture &&
-                             (bit.value().contentRev != m_layerRev || bit.value().targetW < kHiBaseWidth));
+                             (bit.value().contentRev != m_layerRev ||
+                              (bit.value().targetW < kHiBaseWidth &&
+                               (!s_reuseBaseAsSharp || ptW * m_zoom > kFastBaseWidth * 1.08))));
 
         if (needFast) {
             fv_tile_buf *prev = fv_preview_get_or_queue(m_doc, p, kFastBaseWidth, m_rotation, m_viewGen);
@@ -1546,6 +1564,36 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
             if (outCellScale) *outCellScale = bestCellS;
         };
 
+        static const bool s_skipCoveredTiles =
+            (!qEnvironmentVariableIsSet("FOLVO_SKIP_COVERED_TILES") ||
+             qEnvironmentVariableIntValue("FOLVO_SKIP_COVERED_TILES") != 0);
+
+        /* Sequence A: If GPU-ready base already meets or exceeds viewport resolution (e.g. fit-page
+         * on ordinary documents), reuse it as both base AND sharp representation — avoiding 2-3x
+         * redundant full-page rasterization on open. */
+        if (s_reuseBaseAsSharp && hasBase && bit.value().contentRev == m_layerRev &&
+            baseEffScale >= m_zoom * 0.96 && !m_panning) {
+            validCoveredArea += pageVisA;
+            nativeCoveredArea += pageVisA;
+            m_lastFallbackLookups.store(0);
+            m_lastFrameUploads.store(0);
+            SceneRoot::clearChildren(pn.searchLayer);
+            for (int i = 0; i < m_searchHits.size(); ++i) {
+                if (m_searchHits[i].page != p) continue;
+                const fv_rect r = m_searchHits[i].rect;
+                const QColor col = (i == m_searchIdx) ? QColor(255, 122, 20, 120) : QColor(255, 224, 38, 95);
+                pn.searchLayer->appendChildNode(new QSGSimpleRectNode(
+                    QRectF(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0), col));
+            }
+            pn.lastNodeKey = nodeKey;
+            pn.lastAllExact = true;
+            pn.lastMotion = inMotion;
+            pn.lastSharp = true;
+            pn.lastHasBase = hasBase;
+            pn.nodesValid = true;
+            continue;
+        }
+
         for (int ty = vty0; ty <= vty1; ++ty) {
             for (int tx = vtx0; tx <= vtx1; ++tx) {
                 const double cellX0 = (tx * ts) / static_cast<double>(pyrScale);
@@ -1575,7 +1623,11 @@ QSGNode *PdfViewItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
                     /* Compute best cached fallback covering this exact missing cell */
                     findBestFallbackForCell(cellX0, cellY0, cellX1, cellY1, &cellFbScale, true);
 
-                    if (!suspended) {
+                    /* Sequence B: During motion, skip queueing redundant lower-res tile if a valid
+                     * higher-res cached tile already covers the cell at >= target resolution. */
+                    const bool coveredByHigherRes = (inMotion && s_skipCoveredTiles && cellFbScale >= pyrScale * 0.99);
+
+                    if (!suspended && !coveredByHigherRes) {
                         const double cellFbRatio = (m_zoom > 0.001f) ? (cellFbScale / m_zoom) : 0.0;
                         const bool severelyDegraded = (cellFbRatio < 0.35);
                         const bool nearNativeFb = (cellFbRatio >= 0.70);

@@ -1,6 +1,6 @@
 Name:           folvo
 Version:        0.1.0
-Release:        7%{?dist}
+Release:        8%{?dist}
 Summary:        Ultra-fast, clean, minimal PDF reader powered by Folvo Core (libfolvo)
 
 License:        AGPL-3.0-or-later
